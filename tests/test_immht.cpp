@@ -445,6 +445,35 @@ void test_corrupt_attach_and_duplicate_direct() {
     auto d2 = ImmutableMapBuilder<uint64_t, uint64_t, TableKind::kCuckoo>::Build(dup);
     REQUIRE(!d1.ok() && d1.status().code == StatusCode::kDuplicateKey);
     REQUIRE(!d2.ok() && d2.status().code == StatusCode::kDuplicateKey);
+
+    // Non-finite or out-of-range BuildOptions (NaN, +Inf, -Inf, 0.0, 1.0) must be rejected cleanly.
+    const std::array<double, 5> kBadLfs{
+        std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+        -0.5,
+        1.0,
+    };
+    for (double bad_lf : kBadLfs) {
+        BuildOptions opts;
+        opts.target_load_factor = bad_lf;
+        auto b1 = ImmutableMapBuilder<uint64_t, uint64_t, TableKind::kPtrFph>::Build(items, opts);
+        auto b2 = ImmutableMapBuilder<uint64_t, uint64_t, TableKind::kCuckoo>::Build(items, opts);
+        REQUIRE(!b1.ok() && b1.status().code == StatusCode::kInvalidArgument);
+        REQUIRE(!b2.ok() && b2.status().code == StatusCode::kInvalidArgument);
+    }
+    const std::array<double, 4> kBadLambdas{
+        std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+        0.1,
+    };
+    for (double bad_lam : kBadLambdas) {
+        BuildOptions opts;
+        opts.ptr_fph_lambda = bad_lam;
+        auto b1 = ImmutableMapBuilder<uint64_t, uint64_t, TableKind::kPtrFph>::Build(items, opts);
+        REQUIRE(!b1.ok() && b1.status().code == StatusCode::kInvalidArgument);
+    }
 }
 
 template <TableKind Kind>

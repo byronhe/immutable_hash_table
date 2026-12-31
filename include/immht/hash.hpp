@@ -130,7 +130,7 @@ concept ByteSlice = std::convertible_to<const T&, std::string_view>;
     static constexpr uint8_t kEmptyPad[16]{};
     const uint8_t* ptr = (len == 0 || data == nullptr) ? kEmptyPad : static_cast<const uint8_t*>(data);
     const uint32_t seed32 = static_cast<uint32_t>(seed ^ (seed >> 32));
-    return ::gxhash::gxhash64(ptr, static_cast<int>(len), seed32);
+    return ::gxhash::gxhash64(ptr, len, seed32);
 }
 #endif
 

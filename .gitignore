@@ -4,3 +4,5 @@ build/
 *.bin
 *.tmp
 requirements_immutable_hash_table.md
+__pycache__/
+*.pyc

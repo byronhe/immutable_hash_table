@@ -202,12 +202,12 @@ private:
                                             const BuildOptions& opts, HashFunc hash_func) {
         if constexpr (Kind == TableKind::kPtrFph) {
             const double lf =
-                (opts.target_load_factor > 0.0) ? opts.target_load_factor : 0.96;
+                (opts.target_load_factor != 0.0) ? opts.target_load_factor : 0.96;
             return ImplBuilder::Build(items, key_of, lf, opts.ptr_fph_lambda, opts.seed_base,
                                       hash_func);
         } else {
             const double lf =
-                (opts.target_load_factor > 0.0) ? opts.target_load_factor : 0.95;
+                (opts.target_load_factor != 0.0) ? opts.target_load_factor : 0.95;
             return ImplBuilder::Build(items, key_of, lf, opts.seed_base, hash_func);
         }
     }

@@ -217,7 +217,8 @@ public:
     template <class ItemRange, class KeyOfFn>
     static StatusOr<std::string> Build(const ItemRange& items, const KeyOfFn& key_of,
                                        double target_lf, uint64_t seed_base, HashFunc hash_func) {
-        if (target_lf <= 0.0 || target_lf > 0.99 || !is_supported(hash_func)) {
+        if (!std::isfinite(target_lf) || target_lf <= 0.0 || target_lf > 0.99 ||
+            !is_supported(hash_func)) {
             return Status::Error(StatusCode::kInvalidArgument, "invalid Cuckoo build parameters");
         }
 

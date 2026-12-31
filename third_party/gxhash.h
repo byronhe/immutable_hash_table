@@ -80,7 +80,7 @@ GXHASH_INLINE state get_partial_safe(const uint8_t* data, size_t len) noexcept {
     return _mm_loadu_si128(reinterpret_cast<const state*>(buffer));
 }
 
-GXHASH_INLINE state get_partial(const state* p, int len) noexcept {
+GXHASH_INLINE state get_partial(const state* p, size_t len) noexcept {
     state partial;
 #if !GXHASH_UNDER_ASAN
     if (check_same_page(p)) {
@@ -95,7 +95,7 @@ GXHASH_INLINE state get_partial(const state* p, int len) noexcept {
     } else
 #endif
     {
-        partial = get_partial_safe(reinterpret_cast<const uint8_t*>(p), static_cast<size_t>(len));
+        partial = get_partial_safe(reinterpret_cast<const uint8_t*>(p), len);
     }
 
     // Prevents padded zeroes from introducing bias
@@ -186,7 +186,7 @@ GXHASH_INLINE state get_partial_safe(const uint8_t* data, size_t len) noexcept {
     return vld1q_s8(reinterpret_cast<const int8_t*>(buffer));
 }
 
-GXHASH_INLINE state get_partial(const state* p, int len) noexcept {
+GXHASH_INLINE state get_partial(const state* p, size_t len) noexcept {
     int8x16_t partial;
 #if !GXHASH_UNDER_ASAN
     if (check_same_page(p)) {
@@ -200,7 +200,7 @@ GXHASH_INLINE state get_partial(const state* p, int len) noexcept {
     } else
 #endif
     {
-        partial = get_partial_safe(reinterpret_cast<const uint8_t*>(p), static_cast<size_t>(len));
+        partial = get_partial_safe(reinterpret_cast<const uint8_t*>(p), len);
     }
 
     // Prevents padded zeroes from introducing bias
@@ -251,8 +251,8 @@ GXHASH_INLINE state finalize(state hash, uint32_t seed) noexcept {
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__ARM_NEON) || defined(__ARM_NEON__) || \
     defined(__aarch64__)
-GXHASH_INLINE state gxhash_impl(const uint8_t* input, int len, uint32_t seed) noexcept {
-    constexpr int VECTOR_SIZE = static_cast<int>(sizeof(state));
+GXHASH_INLINE state gxhash_impl(const uint8_t* input, size_t len, uint32_t seed) noexcept {
+    constexpr size_t VECTOR_SIZE = sizeof(state);
     const state* p = reinterpret_cast<const state*>(input);
     const state* v = p;
     state hash_vector = create_empty();
@@ -260,10 +260,10 @@ GXHASH_INLINE state gxhash_impl(const uint8_t* input, int len, uint32_t seed) no
     if (len <= VECTOR_SIZE) {
         hash_vector = get_partial(v, len);
     } else {
-        int remaining_blocks_count = len / VECTOR_SIZE;
-        constexpr int UNROLL_FACTOR = 8;
+        size_t remaining_blocks_count = len / VECTOR_SIZE;
+        constexpr size_t UNROLL_FACTOR = 8;
         if (len >= VECTOR_SIZE * UNROLL_FACTOR) {
-            const int unrollable_blocks_count =
+            const size_t unrollable_blocks_count =
                 (len / (VECTOR_SIZE * UNROLL_FACTOR)) * UNROLL_FACTOR;
             const state* end_address = v + unrollable_blocks_count;
 
@@ -297,7 +297,7 @@ GXHASH_INLINE state gxhash_impl(const uint8_t* input, int len, uint32_t seed) no
             hash_vector = compress(hash_vector, v0);
         }
 
-        const int remaining_bytes = len % VECTOR_SIZE;
+        const size_t remaining_bytes = len % VECTOR_SIZE;
         if (remaining_bytes > 0) {
             const state partial_vector = get_partial(v, remaining_bytes);
             hash_vector = compress(hash_vector, partial_vector);
@@ -312,7 +312,7 @@ GXHASH_INLINE state gxhash_impl(const uint8_t* input, int len, uint32_t seed) no
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__ARM_NEON) || defined(__ARM_NEON__) || \
     defined(__aarch64__)
-[[nodiscard]] GXHASH_ENTRY_INLINE uint32_t gxhash32(const uint8_t* input, int len,
+[[nodiscard]] GXHASH_ENTRY_INLINE uint32_t gxhash32(const uint8_t* input, size_t len,
                                                     uint32_t seed) noexcept {
     const detail::state full_hash = detail::gxhash_impl(input, len, seed);
     uint32_t out = 0;
@@ -320,7 +320,7 @@ GXHASH_INLINE state gxhash_impl(const uint8_t* input, int len, uint32_t seed) no
     return out;
 }
 
-[[nodiscard]] GXHASH_ENTRY_INLINE uint64_t gxhash64(const uint8_t* input, int len,
+[[nodiscard]] GXHASH_ENTRY_INLINE uint64_t gxhash64(const uint8_t* input, size_t len,
                                                     uint32_t seed) noexcept {
     const detail::state full_hash = detail::gxhash_impl(input, len, seed);
     uint64_t out = 0;

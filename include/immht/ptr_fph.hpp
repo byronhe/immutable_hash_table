@@ -201,7 +201,8 @@ public:
     static StatusOr<std::string> Build(const ItemRange& items, const KeyOfFn& key_of,
                                        double target_lf, double lambda, uint64_t seed_base,
                                        HashFunc hash_func) {
-        if (target_lf <= 0.0 || target_lf > 0.99 || lambda <= 0.1 || !is_supported(hash_func)) {
+        if (!std::isfinite(target_lf) || target_lf <= 0.0 || target_lf > 0.99 ||
+            !std::isfinite(lambda) || lambda <= 0.1 || !is_supported(hash_func)) {
             return Status::Error(StatusCode::kInvalidArgument, "invalid PtrFph build parameters");
         }
 
@@ -212,6 +213,10 @@ public:
         if (n > 0) {
             num_slots = std::max<uint64_t>(4, static_cast<uint64_t>(std::ceil(n / target_lf)));
             num_buckets = std::max<uint64_t>(2, static_cast<uint64_t>(std::ceil(n / lambda)));
+            if (num_buckets > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+                return Status::Error(StatusCode::kInvalidArgument,
+                                     "num_buckets exceeds int32_t owner index limit");
+            }
             num_buckets_p1 = std::max<uint64_t>(
                 1, std::min<uint64_t>(num_buckets - 1,
                                       static_cast<uint64_t>(std::llround(num_buckets * 0.30))));
@@ -363,7 +368,7 @@ public:
                 uint8_t chosen_pilot = 0;
                 uint8_t best_pilot = 0;
                 bool found_free = false;
-                uint32_t best_score = std::numeric_limits<uint32_t>::max();
+                uint64_t best_score = std::numeric_limits<uint64_t>::max();
                 const size_t start_p = static_cast<size_t>(rng() & 255u);
 
                 for (size_t off_p = 0; off_p < 256; ++off_p) {
@@ -371,7 +376,8 @@ public:
                     const uint64_t ph = kPilotHash[p];
                     cand_slots.resize(sz);
                     bool self_collide = false;
-                    uint32_t score = 0;
+                    bool has_conflict = false;
+                    uint64_t score = 0;
                     for (uint32_t i = 0; i < sz; ++i) {
                         const size_t s = static_cast<size_t>(fastrange64(b_items[i].h ^ ph, num_slots));
                         cand_slots[i] = s;
@@ -386,17 +392,19 @@ public:
                         }
                         const int32_t own = owner[s];
                         if (own != -1) {
-                            const uint32_t osz = bucket_counts[own];
-                            score += osz * osz;
-                            if (recent_evict_epoch[own] + 4 >= epoch) {
-                                score += 10000u;
-                            }
+                            has_conflict = true;
+                            const uint64_t osz = bucket_counts[own];
+                            const uint64_t pen =
+                                osz * osz + ((recent_evict_epoch[own] + 4 >= epoch) ? 10000ull : 0ull);
+                            score = (std::numeric_limits<uint64_t>::max() - score < pen)
+                                        ? std::numeric_limits<uint64_t>::max()
+                                        : (score + pen);
                         }
                     }
                     if (self_collide) {
                         continue;
                     }
-                    if (score == 0) {
+                    if (!has_conflict) {
                         chosen_pilot = p;
                         found_free = true;
                         break;
@@ -408,7 +416,7 @@ public:
                 }
 
                 if (!found_free) {
-                    if (best_score == std::numeric_limits<uint32_t>::max() || evict_count >= max_evicts) {
+                    if (best_score == std::numeric_limits<uint64_t>::max() || evict_count >= max_evicts) {
                         failed = true;
                         break;
                     }
