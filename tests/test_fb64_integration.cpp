@@ -134,7 +134,7 @@ int main() {
         immht::ImmutableMapBuilder<uint32_t, Emit4, immht::TableKind::kPtrFph>::Build(hmm_items);
     REQUIRE(hmm_blob.ok());
 
-    // 3. Build variable-length FlatBuffers mini-tables packed inside 64-bit obj_arena + CuckooTag8 index
+    // 3. Build variable-length FlatBuffers mini-tables packed inside 64-bit obj_arena + Cuckoo index
     std::vector<uint8_t> obj_arena;
     std::vector<std::pair<uint32_t, uint64_t>> obj_items;
     for (uint32_t id = 100; id < 300; ++id) {

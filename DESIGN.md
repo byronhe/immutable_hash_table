@@ -516,8 +516,8 @@ public:
     [[nodiscard]] auto find(const Key& key, const KeyOfFn& key_of) const noexcept;
 
     // 3) 批量预取查询 (重叠多次 L3/DRAM 读延迟, PtrFph 支持无分支流水预取)
-    template <size_t Lookahead = 16, class QueryKey, KeyProjector<SlotKey> KProj, class Callback>
-    void find_batch(std::span<const QueryKey> queries, const KProj& kproj, Callback&& cb) const noexcept;
+    template <size_t Lookahead = 16, class Key, KeyOf<SlotKey> KeyOfFn, class Callback>
+    void find_batch(std::span<const Key> keys, const KeyOfFn& key_of, Callback&& cb) const noexcept;
 
     [[nodiscard]] uint64_t size() const noexcept;
     [[nodiscard]] uint64_t slot_count() const noexcept;
@@ -632,21 +632,22 @@ immutable_hash_table/
 │   ├── rapidhash.h               # 原版上游 rapidhash V3 (未经修改拷贝, key 用 rapidhashNano, checksum 用 rapidhash)
 │   └── gxhash.h                  # 基于 smhasher/gxhash.{h,c} 合并的 header-only inline C++20 版 (namespace gxhash)
 ├── include/immht/
+│   ├── status.hpp                # StatusCode / Status / StatusOr 错误码与状态返回类型
 │   ├── hash.hpp                  # 封装 third_party/rapidhash.h 与 gxhash.h, fastrange64, tag8
 │   ├── format.hpp                # 128B TableHeader (含 rapidhash 全表校验和), Attach 校验, AoS/SoA 偏移计算
-│   ├── ptr_fph.hpp               # StaticPtrFph 离线构建器与只读查询视图 (+ find_batch)
-│   ├── cuckoo_tag8.hpp           # StaticCuckooTag8 快速离线构建器与 SWAR 只读查询视图
+│   ├── ptr_fph.hpp               # PtrFphBuilder 离线构建器与 PtrFphView 只读查询视图 (+ find_batch)
+│   ├── cuckoo.hpp                # CuckooBuilder 快速离线构建器与 CuckooView SWAR 只读查询视图
 │   ├── imm_map.hpp               # ImmutableMapView / ImmutableSetView / ImmutableMapBuilder / PackedStringRef
 │   └── fb64_adapter.hpp          # 可选 FlatBuffers64 (>2GB) Vector64 辅助封装
-├── tests/                        # 单元测试, 跨平台 golden hash 向量, 畸形 Blob 模糊测试, >2GB offset64 测试
+├── tests/                        # 单元测试, 跨平台 golden hash 向量, 畸形 Table 模糊测试, >2GB offset64 测试
 └── benchmarks/                   # 可复现性能回归基准 (与 cppjiebadat 实测集对齐)
 ```
 
 ### 9.2 分阶段可验证里程碑
 
 1. **M1: 二进制格式与跨平台哈希基元 (`hash.hpp`, `format.hpp`)**. 完成 128B `TableHeader` (含单一口径全表 `checksum`), `Attach` 边界与全表校验, 以及 x86-64 AES-NI 与 macOS arm64 AES+NEON 双后端 `GxHash64`; 门禁: `static_assert(sizeof(TableHeader) == 128)`, Linux x86-64 与 macOS arm64 输出逐比特一致的黄金测试向量, 畸形头/摘要错配/截断缓冲/非 64B 对齐指针均返回错误而非崩溃.
-2. **M2: `PtrFph` 与 `CuckooTag8` 引擎 (`ptr_fph.hpp`, `cuckoo_tag8.hpp`, `imm_map.hpp`)**. 实现 `AoS/SoA`, 定长 POD `SlotVal` (如 `Emit4`), 全值域无哨兵查找与 `find_batch`; 门禁: 100% 往返验证覆盖 `N=0, 1, 1278, 14632, 258826, 4M`, 包含 `UINT32_MAX`/`UINT64_MAX` 边界键, `LF >= 0.95`.
-3. **M3: 外部文件与 FlatBuffers64 联合验证 (`fb64_adapter.hpp`)**. 验证哈希表 Blob 嵌入独立 `mmap` 文件及 `FlatBufferBuilder64` (>2.5GB 载荷) 后直接 `Attach`; 门禁: 跨平台构建的二进制文件可在 Linux x86-64 与 macOS arm64 互相挂载并通过 `Verifier` 与 `find` 校验.
+2. **M2: `PtrFph` 与 `Cuckoo` 引擎 (`ptr_fph.hpp`, `cuckoo.hpp`, `imm_map.hpp`)**. 实现 `AoS/SoA`, 定长 POD `Value` (如 `Emit4`), 全值域无哨兵查找与 `find_batch`; 门禁: 100% 往返验证覆盖 `N=0, 1, 1278, 14632, 258826, 4M`, 包含 `UINT32_MAX`/`UINT64_MAX` 边界键, `LF >= 0.95`.
+3. **M3: 外部文件与 FlatBuffers64 联合验证 (`fb64_adapter.hpp`)**. 验证哈希表 Table 嵌入独立 `mmap` 文件及 `FlatBufferBuilder64` (>2.5GB 载荷) 后直接 `Attach`; 门禁: 跨平台构建的二进制文件可在 Linux x86-64 与 macOS arm64 互相挂载并通过 `Verifier` 与 `find` 校验.
 4. **M4: `cppjiebadat` 集成与回归基准 (`benchmarks/`)**. 产出 `HMMModel` (`Emit4`), `idf`, `stop_words` 离线构建工具与只读加载对比基准; 门禁: 查询结果与原 `std::unordered_map` 100% 一致, 内存与延迟达到第 4 节及第 8 节指标.
 
 ---

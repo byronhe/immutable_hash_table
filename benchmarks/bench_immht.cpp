@@ -389,7 +389,7 @@ int main() {
         auto proj = [abase](uint64_t h) noexcept -> std::string_view {
             return {abase + immht::PackedStringRef::offset(h), immht::PackedStringRef::length(h)};
         };
-        std::cout << "\n--- W3: stop_words Set<u64> (SoA, SlotVal=void, 10%H/90%M, N=" << keys.size() << ") ---\n";
+        std::cout << "\n--- W3: stop_words Set<u64> (SoA, Value=void, 10%H/90%M, N=" << keys.size() << ") ---\n";
         for (auto kind : {immht::TableKind::kPtrFph, immht::TableKind::kCuckoo}) {
             auto run_one = [&]<immht::TableKind K>() {
                 auto t0 = Clock::now();

@@ -11,7 +11,7 @@
 #include <type_traits>
 #include <utility>
 
-#include "immht/cuckoo_tag8.hpp"
+#include "immht/cuckoo.hpp"
 #include "immht/format.hpp"
 #include "immht/hash.hpp"
 #include "immht/ptr_fph.hpp"
