@@ -72,6 +72,20 @@ target("bench_immht")
     add_files("benchmarks/bench_immht.cpp")
     configure_immht_flags()
 
+target("bench_suite")
+    set_kind("binary")
+    add_deps("immht")
+    add_files("benchmarks/bench_suite.cpp")
+    configure_immht_flags()
+
+for _, ex in ipairs({"example_cppjieba", "example_int_maps", "example_int_sets"}) do
+    target(ex)
+        set_kind("binary")
+        add_deps("immht")
+        add_files("examples/" .. ex .. ".cpp")
+        configure_immht_flags()
+end
+
 if is_arch("x86_64", "x64") then
     target("test_mixed_march")
         set_kind("binary")
