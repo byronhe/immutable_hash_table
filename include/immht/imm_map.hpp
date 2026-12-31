@@ -48,34 +48,57 @@ struct BuildOptions {
     double target_load_factor = 0.0;
     double ptr_fph_lambda = 2.6;
     uint64_t seed_base = 0;
+    HashId hash_id = HashId::kAuto;
 };
 
 namespace detail {
 
-template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
+template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA,
+          HashId CompileTimeHash = HashId::kAuto>
 struct EngineTraits;
 
-template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA>
-struct EngineTraits<SlotKey, SlotVal, EngineType::kPtrFph, UseSoA> {
-    using View = PtrFphView<SlotKey, SlotVal, UseSoA>;
+template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA, HashId CompileTimeHash>
+struct EngineTraits<SlotKey, SlotVal, EngineType::kPtrFph, UseSoA, CompileTimeHash> {
+    using View = PtrFphView<SlotKey, SlotVal, UseSoA, CompileTimeHash>;
     using Builder = PtrFphBuilder<SlotKey, SlotVal, UseSoA>;
 };
 
-template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA>
-struct EngineTraits<SlotKey, SlotVal, EngineType::kCuckooTag8, UseSoA> {
-    using View = CuckooTag8View<SlotKey, SlotVal, UseSoA>;
+template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA, HashId CompileTimeHash>
+struct EngineTraits<SlotKey, SlotVal, EngineType::kCuckooTag8, UseSoA, CompileTimeHash> {
+    using View = CuckooTag8View<SlotKey, SlotVal, UseSoA, CompileTimeHash>;
     using Builder = CuckooTag8Builder<SlotKey, SlotVal, UseSoA>;
 };
 
+template <class ProjectedT>
+[[nodiscard]] inline StatusOr<HashId> resolve_build_hash_id(HashId requested) noexcept {
+    if constexpr (ByteSliceKey<ProjectedT>) {
+        if (requested == HashId::kAuto) {
+            return default_string_hash_id();
+        }
+        if (requested == HashId::kRapidMix64 || !hash_id_supported_on_platform(requested)) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "requested HashId not valid for byte-slice keys on this platform");
+        }
+        return requested;
+    } else {
+        if (requested == HashId::kAuto || requested == HashId::kRapidMix64) {
+            return HashId::kRapidMix64;
+        }
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "integer SlotKey requires HashId::kAuto or HashId::kRapidMix64");
+    }
+}
+
 }  // namespace detail
 
-/// Zero-copy read-only view over an attached 64-byte-aligned static hash table blob.
+/// Zero-copy read-only view over an attached static hash table blob.
 template <SlotInt SlotKey, ValidSlotVal SlotVal = void, EngineType Engine = EngineType::kPtrFph,
-          LayoutMode Layout = LayoutMode::kAuto>
+          LayoutMode Layout = LayoutMode::kAuto, HashId CompileTimeHash = HashId::kAuto>
 class ImmutableMapView {
 public:
     static constexpr bool kUseSoA = resolve_use_soa<SlotKey, SlotVal, Layout>();
-    using ImplView = typename detail::EngineTraits<SlotKey, SlotVal, Engine, kUseSoA>::View;
+    using ImplView =
+        typename detail::EngineTraits<SlotKey, SlotVal, Engine, kUseSoA, CompileTimeHash>::View;
 
     /// Validates headers/alignment/bounds and full-table checksum, attaching zero-copy to user bytes.
     [[nodiscard]] static StatusOr<ImmutableMapView> Attach(
@@ -145,10 +168,11 @@ private:
 };
 
 /// Read-only Set view alias (SlotVal = void, SoA layout).
-template <SlotInt SlotKey, EngineType Engine = EngineType::kPtrFph>
-using ImmutableSetView = ImmutableMapView<SlotKey, void, Engine, LayoutMode::kSoA>;
+template <SlotInt SlotKey, EngineType Engine = EngineType::kPtrFph,
+          HashId CompileTimeHash = HashId::kAuto>
+using ImmutableSetView = ImmutableMapView<SlotKey, void, Engine, LayoutMode::kSoA, CompileTimeHash>;
 
-/// Offline builder producing 64-byte-aligned serialized blobs for ImmutableMapView / ImmutableSetView.
+/// Offline builder producing serialized std::string blobs for ImmutableMapView / ImmutableSetView.
 template <SlotInt SlotKey, ValidSlotVal SlotVal = void, EngineType Engine = EngineType::kPtrFph,
           LayoutMode Layout = LayoutMode::kAuto>
 class ImmutableMapBuilder {
@@ -170,8 +194,11 @@ public:
         BuildOptions opts = {})
         requires(!std::is_void_v<SlotVal>) {
         using ProjectedT = std::invoke_result_t<const KProj&, SlotKey>;
-        constexpr HashId hid = default_hash_id_for_query<ProjectedT>();
-        return build_impl(items, kproj, opts, hid);
+        auto hid = detail::resolve_build_hash_id<ProjectedT>(opts.hash_id);
+        if (!hid) {
+            return hid.status();
+        }
+        return build_impl(items, kproj, opts, hid.value());
     }
 
     /// Builds a direct integer Set blob (SlotVal = void).
@@ -187,8 +214,11 @@ public:
                                                      const KProj& kproj, BuildOptions opts = {})
         requires(std::is_void_v<SlotVal>) {
         using ProjectedT = std::invoke_result_t<const KProj&, SlotKey>;
-        constexpr HashId hid = default_hash_id_for_query<ProjectedT>();
-        return build_impl(keys, kproj, opts, hid);
+        auto hid = detail::resolve_build_hash_id<ProjectedT>(opts.hash_id);
+        if (!hid) {
+            return hid.status();
+        }
+        return build_impl(keys, kproj, opts, hid.value());
     }
 
 private:

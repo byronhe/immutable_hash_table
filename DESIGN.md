@@ -205,11 +205,12 @@
 
 ### 3.5 锁定哈希函数选型与位域划分不变量
 
-为保持代码极简, 可维护且跨平台生成完全一致的二进制文件, 正式库仅收敛保留 **2 个哈希函数** (第 3.2–3.4 节中的其余候选函数仅作为淘汰对照数据):
+为保持代码极简并实现全库 100% header-only 免 LTO 满血内联, 字符串哈希基于上游 `rapidhash.h` 与转为纯头文件的 `gxhash.h`, 正式库收敛保留 **3 个哈希函数**:
 
-1. **整数键专用 (`HashId::kRapidMix64 = 1`)**: `rapid_mix(k ^ seed ^ rapid_secret[0], rapid_secret[1])`. 在 L2 驻留整数表 (W1) 中凭借无跨域 GPR 乘法 (`mulx` on x86-64, `mul`+`umulh` on arm64) 击败 `aesenc_u64_2r` (Miss 延迟 `3.46` vs `7.44 ns`, 领先 **2.15 倍**; Hit `6.56` vs `7.33 ns`), 且两条平台指令输出严格比特一致.
-2. **字节切片与字符串专用 (`HashId::kGxHash64 = 2`)**: 128-bit AES `GxHash64` (`_mm_aesenc_si128` / `_mm_aesenclast_si128` on x86-64; ARMv8 AES+NEON on macOS arm64). 一套算法覆盖短中长全部字符串 (`idf.utf8` 吞吐 `5.51 ns`, `16B` `2.59 ns`, `1024B` `51.44 GB/s`), 无需同时维护 `rapidhashNano` 与 `XXH3_64bits`; 且其 128-bit 终态可直接提供 `CuckooTag8` 所需的两个独立 64 位哈希.
-3. **强制位域隔离不变量**: `fastrange64(h, M) = ((unsigned __int128)h * M) >> 64` 消耗哈希值**最高位** `[64 - log2(M) .. 63]`. 因此任何 8 位指纹 `tag8(h)` **必须**取低 8 位 (`uint8_t t = h & 0xFF; return t ? t : 1;`), 若错用 `h >> 56`, 将导致同桶键的 `tag8` 高度重合 (本次原型实测初期即因此出现组内平均 10–48 次冗余键比较, 修正后降至 1.02–1.07 次).
+1. **整数键专用 (`HashId::kRapidMix64 = 1`)**: 直接调用上游 `rapidhash.h` 的 `rapid_mix(k ^ seed ^ rapid_secret[0], rapid_secret[1])`. 在 L2 驻留整数表 (W1) 中凭借无跨域 GPR 乘法 (`mulx` on x86-64, `mul`+`umulh` on arm64) 击败 `aesenc_u64_2r` (Miss 延迟 `3.46` vs `7.44 ns`, 领先 **2.15 倍**; Hit `6.56` vs `7.33 ns`), 且两条平台指令输出严格比特一致.
+2. **可移植与无 AES 字节切片/字符串哈希 (`HashId::kRapidHash64 = 2`)**: 直接调用上游 `rapidhash.h` 的 `rapidhashNano_withSeed(data, len, seed)`. 纯 GPR 64x64->128 位乘法混合, 针对绝大多数 `<512B` 词典/实体短字符串优化 (相比宽循环版 `rapidhash_withSeed` 在 `idf.utf8` 快约 `0.4–1.3 ns/key`), 无 AES 指令依赖 (`--aes=n` / `-mno-aes` 正常可用), 并且是 x86-64 与 arm64 跨平台共享二进制词典的推荐选项. `TableHeader::checksum` 全表多 MB 摘要则单独采用 `rapidhash_withSeed` (112B 宽循环).
+3. **硬件 AES 字符串加速哈希 (`HashId::kGxHash64 = 3`)**: 将上游 `smhasher/gxhash.{h,c}` 合并为命名空间 `gxhash::` 封装的纯内联头文件 `third_party/gxhash.h` (`IMMHT_HAS_GXHASH == 1` 时默认启用). 无需依赖 LTO 即可在 `find()` 热路径内联执行, 并带有 `GXHASH_UNDER_ASAN` 红区回退与 ARM64 C++ 显式向量转换. 需注意 `gxhash64` 接受 `int len` 上限, 因此**跨架构共享或无 AES 硬件场景**应显式指定 `HashId::kRapidHash64`.
+4. **强制位域隔离不变量**: `fastrange64(h, M) = ((unsigned __int128)h * M) >> 64` 消耗哈希值**最高位** `[64 - log2(M) .. 63]`. 因此任何 8 位指纹 `tag8(h)` **必须**取低 8 位 (`uint8_t t = h & 0xFF; return t ? t : 1;`), 若错用 `h >> 56`, 将导致同桶键的 `tag8` 高度重合 (本次原型实测初期即因此出现组内平均 10–48 次冗余键比较, 修正后降至 1.02–1.07 次).
 
 ### 3.6 Linux x86-64 与 macOS aarch64/arm64 跨平台兼容设计
 
@@ -412,10 +413,10 @@
 | 偏移 | 字节数 | 字段名 | 说明 |
 | --- | --- | --- | --- |
 | `0x00` | 8 | `magic[8]` | 固定标识 `"IMMHTB1\0"` |
-| `0x08` | 8 | `checksum` | 覆盖 `[0x10..total_bytes)` 连续区间 (全部头部可变字段与载荷) 的单次 `GxHash64` 校验和 |
+| `0x08` | 8 | `checksum` | 覆盖 `[0x10..total_bytes)` 连续区间 (全部头部可变字段与载荷) 的单次 `rapidhash_withSeed` 校验和 |
 | `0x10` | 1 | `version` | 格式版本号 (`1`) |
 | `0x11` | 1 | `engine_type` | `1 = kPtrFph`, `2 = kCuckooTag8` |
-| `0x12` | 1 | `hash_id` | `1 = kRapidMix64`, `2 = kGxHash64` |
+| `0x12` | 1 | `hash_id` | `1 = kRapidMix64`, `2 = kRapidHash64` (`rapidhashNano_withSeed`), `3 = kGxHash64` |
 | `0x13` | 1 | `key_size` | `4` (`uint32_t`) 或 `8` (`uint64_t`) |
 | `0x14` | 2 | `val_size` | `0` (Set), `4` (`u32`), `8` (`u64`), 或定长 POD 结构体字节数 (如 `Emit4` 为 `16`) |
 | `0x16` | 1 | `flags` | bit 0: `kSoA`, bit 1: `kLittleEndian (1)` |
@@ -434,7 +435,7 @@
 - **边界与全表摘要校验 (`Attach` 阶段一次性执行, 查询热路径零冗余分支)**:
   1. 检查 `bytes.size() >= sizeof(TableHeader)` (128B) 且基址满足 `max(8, alignof(SlotVal))` 对齐要求 (`mmap` 页基址天然满足 64B 物理缓存行对齐; 内存中的 `std::string` 同样可直接挂载).
   2. 检查 `magic == "IMMHTB1\0"`、`version == 1`、`sizeof(TableHeader) <= total_bytes <= span.size()`.
-  3. 无条件执行全表摘要校验: 以固定种子对 16B 对齐的 `[0x10..total_bytes)` 连续区间调用**单次** 64 位 `GxHash64`, 若与 `checksum` 不一致立即返回 `StatusCode::kChecksumMismatch`, 防止静默损坏进入查询阶段.
+  3. 无条件执行全表摘要校验: 以固定种子对 16B 对齐的 `[0x10..total_bytes)` 连续区间调用**单次** 64 位 `rapidhash_withSeed`, 若与 `checksum` 不一致立即返回 `StatusCode::kChecksumMismatch`, 防止静默损坏进入查询阶段.
   4. 检查 `reserved0 == 0`、`reserved1[0..6] == 0`, 且 `engine_type`, `hash_id`, `key_size`, `val_size`, `flags & kSoA` 与模板实参严格匹配.
   5. 检查 `num_slots >= num_items`, `num_buckets >= 2`, `num_buckets_p1 < num_buckets`, 以及各内部数组按对齐偏移计算的结束位置严格等于 `total_bytes`, 防止截断或畸形数据越界读取.
 
@@ -459,7 +460,7 @@
 namespace immht {
 
 enum class EngineType : uint8_t { kPtrFph = 1, kCuckooTag8 = 2 };
-enum class HashId     : uint8_t { kRapidMix64 = 1, kGxHash64 = 2 };
+enum class HashId     : uint8_t { kAuto = 0, kRapidMix64 = 1, kRapidHash64 = 2, kGxHash64 = 3 };
 enum class LayoutMode : uint8_t { kAuto = 0, kAoS = 1, kSoA = 2 };
 
 template <class T>
@@ -623,10 +624,13 @@ root_type DictArchive64;
 
 ```text
 immutable_hash_table/
-├── xmake.lua                     # C++20; Linux: -march=haswell -maes (或 -march=native -mtune=znver2); macOS: arm64 NEON+AES
+├── xmake.lua                     # C++20 header-only; 支持 --aes=y/n 开关 (默认开启 gxhash, 关闭时使用纯 GPR -mno-aes)
+├── third_party/
+│   ├── rapidhash.h               # 原版上游 rapidhash V3 (未经修改拷贝, key 用 rapidhashNano, checksum 用 rapidhash)
+│   └── gxhash.h                  # 基于 smhasher/gxhash.{h,c} 合并的 header-only inline C++20 版 (namespace gxhash)
 ├── include/immht/
-│   ├── hash.hpp                  # 仅保留 2 个哈希: rapid_mix (u32/u64) + 跨平台 GxHash64 (x86 AES-NI / arm64 AES+NEON), fastrange64, tag8
-│   ├── format.hpp                # 128B TableHeader (含头/载荷校验和), Attach 校验, AoS/SoA 偏移计算
+│   ├── hash.hpp                  # 封装 third_party/rapidhash.h 与 gxhash.h, fastrange64, tag8
+│   ├── format.hpp                # 128B TableHeader (含 rapidhash 全表校验和), Attach 校验, AoS/SoA 偏移计算
 │   ├── ptr_fph.hpp               # StaticPtrFph 离线构建器与只读查询视图 (+ find_batch)
 │   ├── cuckoo_tag8.hpp           # StaticCuckooTag8 快速离线构建器与 SWAR 只读查询视图
 │   ├── imm_map.hpp               # ImmutableMapView / ImmutableSetView / ImmutableMapBuilder / PackedStringRef

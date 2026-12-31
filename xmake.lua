@@ -11,27 +11,56 @@ option("native")
     set_description("Use -march=native (-mtune=znver2 on x86_64 Linux) instead of portable Haswell/ARMv8 baseline")
 option_end()
 
+option("aes")
+    set_default(true)
+    set_showmenu(true)
+    set_description("Enable hardware AES GxHash64 support via header-only third_party/gxhash.h")
+option_end()
+
+option("asan")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Enable AddressSanitizer + UndefinedBehaviorSanitizer on immht tests and benchmarks")
+option_end()
+
 target("immht")
     set_kind("headeronly")
     add_includedirs("include", {public = true})
+    add_sysincludedirs("third_party", {public = true})
+    if has_config("aes") then
+        if is_arch("x86_64", "x64") then
+            add_cxflags("-maes", {public = true, force = true})
+        elseif is_arch("arm64", "aarch64") then
+            add_cxflags("-march=armv8-a+crypto", {public = true, force = true})
+        end
+    else
+        add_defines("IMMHT_DISABLE_GXHASH=1", {public = true})
+        if is_arch("x86_64", "x64") then
+            add_cxflags("-mno-aes", {public = true, force = true})
+        end
+    end
 
 local function configure_immht_flags()
     add_cxflags("-Wall", "-Wextra", "-Wpedantic", {force = true})
     if is_mode("release") then
         add_cxflags("-O3", "-DNDEBUG", {force = true})
     end
+    if has_config("asan") then
+        add_cxflags("-fsanitize=address,undefined", "-fno-omit-frame-pointer", {force = true})
+        add_ldflags("-fsanitize=address,undefined", {force = true})
+    end
     if is_arch("x86_64", "x64") then
         if has_config("native") then
             if is_plat("linux") then
-                add_cxflags("-march=native", "-mtune=znver2", "-maes", {force = true})
+                add_cxflags("-march=native", "-mtune=znver2", {force = true})
             else
-                add_cxflags("-march=native", "-maes", {force = true})
+                add_cxflags("-march=native", {force = true})
             end
         else
-            add_cxflags("-march=haswell", "-maes", {force = true})
+            add_cxflags("-march=haswell", {force = true})
         end
-    elseif is_arch("arm64", "aarch64") then
-        add_cxflags("-march=armv8-a+crypto", {force = true})
+    elseif is_arch("arm64", "aarch64") and not has_config("aes") then
+        add_cxflags("-march=armv8-a", {force = true})
     end
 end
 

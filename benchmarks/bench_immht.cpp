@@ -309,13 +309,17 @@ int main() {
         auto proj = [abase](uint64_t h) noexcept -> std::string_view {
             return {abase + immht::PackedStringRef::offset(h), immht::PackedStringRef::length(h)};
         };
-        std::cout << "\n--- W2: idf.utf8 PackedStringRef -> double (GxHash64, N=" << items.size() << ") ---\n";
-        for (auto eng : {immht::EngineType::kPtrFph, immht::EngineType::kCuckooTag8}) {
-            auto run_one = [&]<immht::EngineType E>() {
+        std::cout << "\n--- W2: idf.utf8 PackedStringRef -> double (N=" << items.size() << ") ---\n";
+        auto run_w2_case = [&](immht::EngineType eng, immht::HashId hid, const char* label) {
+            auto run_typed = [&]<immht::EngineType E, immht::HashId H>() {
+                immht::BuildOptions opts;
+                opts.hash_id = H;
                 auto t0 = Clock::now();
-                auto blob = immht::ImmutableMapBuilder<uint64_t, double, E>::Build(items, proj).value();
+                auto blob = immht::ImmutableMapBuilder<uint64_t, double, E>::Build(items, proj, opts).value();
                 double bms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                auto view = immht::ImmutableMapView<uint64_t, double, E>::Attach(blob).value();
+                auto view =
+                    immht::ImmutableMapView<uint64_t, double, E, immht::LayoutMode::kAuto, H>::Attach(blob)
+                        .value();
                 std::vector<double> hv, mv, xv;
                 for (int r = 0; r < 7; ++r) {
                     hv.push_back(measure_ns(hits.size(), 1, [&]() {
@@ -334,12 +338,28 @@ int main() {
                         do_not_optimize(s);
                     }));
                 }
-                print_row(E == immht::EngineType::kPtrFph ? "ImmIdf<PtrFph>" : "ImmIdf<CuckooTag8>",
-                          static_cast<double>(blob.size()) / items.size(), view.load_factor(), bms, hv, mv, xv);
+                print_row(label, static_cast<double>(blob.size()) / items.size(), view.load_factor(),
+                          bms, hv, mv, xv);
             };
-            if (eng == immht::EngineType::kPtrFph) run_one.operator()<immht::EngineType::kPtrFph>();
-            else run_one.operator()<immht::EngineType::kCuckooTag8>();
-        }
+            if (eng == immht::EngineType::kPtrFph && hid == immht::HashId::kRapidHash64) {
+                run_typed.operator()<immht::EngineType::kPtrFph, immht::HashId::kRapidHash64>();
+            } else if (eng == immht::EngineType::kCuckooTag8 && hid == immht::HashId::kRapidHash64) {
+                run_typed.operator()<immht::EngineType::kCuckooTag8, immht::HashId::kRapidHash64>();
+            }
+#if IMMHT_HAS_GXHASH
+            else if (eng == immht::EngineType::kPtrFph && hid == immht::HashId::kGxHash64) {
+                run_typed.operator()<immht::EngineType::kPtrFph, immht::HashId::kGxHash64>();
+            } else if (eng == immht::EngineType::kCuckooTag8 && hid == immht::HashId::kGxHash64) {
+                run_typed.operator()<immht::EngineType::kCuckooTag8, immht::HashId::kGxHash64>();
+            }
+#endif
+        };
+        run_w2_case(immht::EngineType::kPtrFph, immht::HashId::kRapidHash64, "ImmIdf<PtrFph,Rapid>");
+        run_w2_case(immht::EngineType::kCuckooTag8, immht::HashId::kRapidHash64, "ImmIdf<Cuckoo,Rapid>");
+#if IMMHT_HAS_GXHASH
+        run_w2_case(immht::EngineType::kPtrFph, immht::HashId::kGxHash64, "ImmIdf<PtrFph,GxHash>");
+        run_w2_case(immht::EngineType::kCuckooTag8, immht::HashId::kGxHash64, "ImmIdf<Cuckoo,GxHash>");
+#endif
     }
 
     // W3: stop_words.utf8 (Set view, SoA, void value, 10% Hit / 90% Miss)

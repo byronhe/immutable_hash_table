@@ -41,21 +41,19 @@ namespace detail {
 }
 
 /// Zero-copy read-only view for EngineType::kCuckooTag8 (2-choice 8-slot buckets, SWAR Meta8).
-template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA>
+template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA, HashId CompileTimeHash = HashId::kAuto>
 class CuckooTag8View {
 public:
     static constexpr size_t kBucketCap = 8;
     using Accessor = ConstSlotAccessor<SlotKey, SlotVal, UseSoA>;
 
     static StatusOr<CuckooTag8View> Attach(std::string_view bytes) noexcept {
-        auto layout_res =
-            validate_blob<SlotKey, SlotVal, EngineType::kCuckooTag8, UseSoA>(bytes);
-        if (!layout_res) {
-            return layout_res.status();
+        auto validated_res =
+            validate_blob<SlotKey, SlotVal, EngineType::kCuckooTag8, UseSoA, CompileTimeHash>(bytes);
+        if (!validated_res) {
+            return validated_res.status();
         }
-        const LayoutOffsets& off = layout_res.value();
-        TableHeader hdr{};
-        std::memcpy(&hdr, bytes.data(), sizeof(TableHeader));
+        const auto& [hdr, off] = validated_res.value();
 
         CuckooTag8View view;
         view.num_items_ = hdr.num_items;
@@ -115,7 +113,7 @@ public:
     template <class QueryKey, class KProj>
     [[nodiscard]] inline auto find_projected(const QueryKey& query,
                                              const KProj& kproj) const noexcept {
-        const uint64_t h = hash_query_key(query, seed_);
+        const uint64_t h = hash_query_key_with_id<CompileTimeHash>(query, seed_, hash_id_);
         const auto [b1, b2, t] = cuckoo_locate(h, num_buckets_, seed_);
 
         uint64_t m1 = swar_match(tags_[b1], t);
@@ -216,7 +214,8 @@ public:
                 }
             }
             if (step < n) {
-                const uint64_t h = hash_query_key(queries[step], seed_);
+                const uint64_t h =
+                    hash_query_key_with_id<CompileTimeHash>(queries[step], seed_, hash_id_);
                 const auto [b1, b2, t] = cuckoo_locate(h, num_buckets_, seed_);
                 ring[step % Lookahead] = Pending{b1, b2, t};
                 prefetch_bucket(b1);
@@ -257,8 +256,8 @@ public:
     template <class ItemRange, class KProj>
     static StatusOr<std::string> Build(const ItemRange& items, const KProj& kproj,
                                        double target_lf, uint64_t seed_base, HashId hash_id) {
-        if (target_lf <= 0.0 || target_lf > 0.99) {
-            return Status::Error(StatusCode::kInvalidArgument, "invalid CuckooTag8 load factor");
+        if (target_lf <= 0.0 || target_lf > 0.99 || !hash_id_supported_on_platform(hash_id)) {
+            return Status::Error(StatusCode::kInvalidArgument, "invalid CuckooTag8 build parameters");
         }
 
         const uint64_t n = static_cast<uint64_t>(items.size());
@@ -352,7 +351,7 @@ public:
                 }
 
                 const auto q = kproj(k);
-                uint64_t cur_h = hash_query_key(q, seed);
+                uint64_t cur_h = hash_query_key_with_id<HashId::kAuto>(q, seed, hash_id);
                 auto [b1, b2, t] = cuckoo_locate(cur_h, num_buckets, seed);
 
                 if (check_dup_in_bucket(b1, cur_h, t, q) || check_dup_in_bucket(b2, cur_h, t, q)) {

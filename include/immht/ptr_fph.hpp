@@ -52,19 +52,18 @@ inline constexpr std::array<uint64_t, 256> kPilotHash = make_pilot_table();
 }
 
 /// Zero-copy read-only view for EngineType::kPtrFph (unified Meta8, zero Sentinel).
-template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA>
+template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA, HashId CompileTimeHash = HashId::kAuto>
 class PtrFphView {
 public:
     using Accessor = ConstSlotAccessor<SlotKey, SlotVal, UseSoA>;
 
     static StatusOr<PtrFphView> Attach(std::string_view bytes) noexcept {
-        auto layout_res = validate_blob<SlotKey, SlotVal, EngineType::kPtrFph, UseSoA>(bytes);
-        if (!layout_res) {
-            return layout_res.status();
+        auto validated_res =
+            validate_blob<SlotKey, SlotVal, EngineType::kPtrFph, UseSoA, CompileTimeHash>(bytes);
+        if (!validated_res) {
+            return validated_res.status();
         }
-        const LayoutOffsets& off = layout_res.value();
-        TableHeader hdr{};
-        std::memcpy(&hdr, bytes.data(), sizeof(TableHeader));
+        const auto& [hdr, off] = validated_res.value();
 
         PtrFphView view;
         view.num_items_ = hdr.num_items;
@@ -107,7 +106,7 @@ public:
     template <class QueryKey, class KProj>
     [[nodiscard]] inline auto find_projected(const QueryKey& query,
                                              const KProj& kproj) const noexcept {
-        const uint64_t h = hash_query_key(query, seed_);
+        const uint64_t h = hash_query_key_with_id<CompileTimeHash>(query, seed_, hash_id_);
         const size_t b = ptr_fph_bucket_of(h, num_buckets_p1_, num_buckets_p2_);
         const size_t s = static_cast<size_t>(fastrange64(h ^ kPilotHash[pilots_[b]], num_slots_));
         if constexpr (std::is_void_v<SlotVal>) {
@@ -177,7 +176,8 @@ public:
                 }
             }
             if (step < n) {
-                const uint64_t h = hash_query_key(queries[step], seed_);
+                const uint64_t h =
+                    hash_query_key_with_id<CompileTimeHash>(queries[step], seed_, hash_id_);
                 const size_t b = ptr_fph_bucket_of(h, num_buckets_p1_, num_buckets_p2_);
                 ring[step % Lookahead].h = h;
                 ring[step % Lookahead].b = b;
@@ -220,7 +220,8 @@ public:
     static StatusOr<std::string> Build(const ItemRange& items, const KProj& kproj,
                                        double target_lf, double lambda, uint64_t seed_base,
                                        HashId hash_id) {
-        if (target_lf <= 0.0 || target_lf > 0.99 || lambda <= 0.1) {
+        if (target_lf <= 0.0 || target_lf > 0.99 || lambda <= 0.1 ||
+            !hash_id_supported_on_platform(hash_id)) {
             return Status::Error(StatusCode::kInvalidArgument, "invalid PtrFph build parameters");
         }
 
@@ -308,7 +309,7 @@ public:
             std::fill(bucket_counts.begin(), bucket_counts.end(), 0u);
             for (uint64_t i = 0; i < n; ++i) {
                 const auto q = kproj(extract_key(items[i]));
-                const uint64_t h = hash_query_key(q, seed);
+                const uint64_t h = hash_query_key_with_id<HashId::kAuto>(q, seed, hash_id);
                 item_hashes[i] = h;
                 const uint32_t b = static_cast<uint32_t>(
                     ptr_fph_bucket_of(h, num_buckets_p1, num_buckets_p2));

@@ -103,9 +103,24 @@ int main() {
     auto idf_proj = [sbase](uint64_t h) noexcept -> std::string_view {
         return {sbase + immht::PackedStringRef::offset(h), immht::PackedStringRef::length(h)};
     };
+    immht::BuildOptions idf_opts;
+    idf_opts.hash_id = immht::HashId::kRapidHash64;
     auto idf_blob =
-        immht::ImmutableMapBuilder<uint64_t, double, immht::EngineType::kPtrFph>::Build(idf_items, idf_proj);
+        immht::ImmutableMapBuilder<uint64_t, double, immht::EngineType::kPtrFph>::Build(
+            idf_items, idf_proj, idf_opts);
     REQUIRE(idf_blob.ok());
+
+#if IMMHT_HAS_GXHASH
+    immht::BuildOptions idf_gx_opts;
+    idf_gx_opts.hash_id = immht::HashId::kGxHash64;
+    auto idf_gx_blob =
+        immht::ImmutableMapBuilder<uint64_t, double, immht::EngineType::kPtrFph>::Build(
+            idf_items, idf_proj, idf_gx_opts);
+    REQUIRE(idf_gx_blob.ok());
+    auto idf_gx_view =
+        immht::ImmutableMapView<uint64_t, double, immht::EngineType::kPtrFph>::Attach(idf_gx_blob.value());
+    REQUIRE(idf_gx_view.ok() && idf_gx_view.value().hash_id() == immht::HashId::kGxHash64);
+#endif
 
     // 2. Build HMM Emit4 map (PtrFph, auto SoA)
     std::vector<std::pair<uint32_t, Emit4>> hmm_items;

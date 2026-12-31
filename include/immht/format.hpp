@@ -122,10 +122,10 @@ static_assert(offsetof(TableHeader, reserved1) == 0x48);
 inline constexpr size_t kChecksumDataOffset = offsetof(TableHeader, version);
 static_assert(kChecksumDataOffset == 0x10);
 
-/// Computes single 64-bit GxHash64 digest over the contiguous range [0x10 .. blob.size()).
+/// Computes single 64-bit full rapidhash digest over the contiguous range [0x10 .. blob.size()).
 [[nodiscard]] inline uint64_t compute_table_checksum(std::string_view blob) noexcept {
     const auto covered = blob.substr(kChecksumDataOffset);
-    return gxhash64_with_seed(covered.data(), covered.size(), kTableChecksumSeed);
+    return rapidhash64_bulk_with_seed(covered.data(), covered.size(), kTableChecksumSeed);
 }
 
 /// Zeroes reserved fields, computes full-table checksum over [0x10..total_bytes), and writes TableHeader to base.
@@ -221,6 +221,12 @@ struct LayoutOffsets {
     uint64_t total_bytes = sizeof(TableHeader);
 };
 
+/// Verified TableHeader and section byte offsets returned by validate_blob().
+struct ValidatedBlob {
+    TableHeader header{};
+    LayoutOffsets offsets{};
+};
+
 [[nodiscard]] inline bool checked_align_up_64(uint64_t x, uint64_t& out) noexcept {
     if (__builtin_add_overflow(x, 63ull, &out)) {
         return false;
@@ -305,8 +311,9 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
 }
 
 /// Validates a serialized table view and verifies the full-table checksum before attaching.
-template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
-[[nodiscard]] inline StatusOr<LayoutOffsets> validate_blob(std::string_view bytes) noexcept {
+template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA,
+          HashId CompileTimeHash = HashId::kAuto>
+[[nodiscard]] inline StatusOr<ValidatedBlob> validate_blob(std::string_view bytes) noexcept {
     if (bytes.size() < sizeof(TableHeader)) {
         return Status::Error(StatusCode::kBufferTooSmall, "buffer smaller than 128-byte TableHeader");
     }
@@ -344,9 +351,14 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
     if (hdr.engine_type != static_cast<uint8_t>(Engine)) {
         return Status::Error(StatusCode::kMetadataMismatch, "engine_type mismatch");
     }
-    if (hdr.hash_id != static_cast<uint8_t>(HashId::kRapidMix64) &&
-        hdr.hash_id != static_cast<uint8_t>(HashId::kGxHash64)) {
-        return Status::Error(StatusCode::kMetadataMismatch, "unknown hash_id");
+    const HashId file_hash_id = static_cast<HashId>(hdr.hash_id);
+    if (!hash_id_supported_on_platform(file_hash_id)) {
+        return Status::Error(StatusCode::kMetadataMismatch, "unsupported or disabled hash_id");
+    }
+    if constexpr (CompileTimeHash != HashId::kAuto) {
+        if (file_hash_id != CompileTimeHash) {
+            return Status::Error(StatusCode::kMetadataMismatch, "compile-time hash_id mismatch");
+        }
     }
     if (hdr.key_size != sizeof(SlotKey)) {
         return Status::Error(StatusCode::kMetadataMismatch, "key_size mismatch");
@@ -389,7 +401,7 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
     if (off.total_bytes != hdr.total_bytes) {
         return Status::Error(StatusCode::kCorruptLayout, "header total_bytes disagrees with layout");
     }
-    return off;
+    return ValidatedBlob{hdr, off};
 }
 
 /// Writes a serialized table blob to disk for direct mmap() loading.
