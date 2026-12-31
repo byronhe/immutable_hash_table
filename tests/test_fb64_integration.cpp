@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -141,13 +140,12 @@ int main() {
 
     // 4. Assemble FlatBufferBuilder64 (all Offset64 vectors before any 32-bit String/Offset)
     flatbuffers::FlatBufferBuilder64 fbb64;
-    auto off_idf = immht::fb64::CreateAlignedVector64(fbb64, idf_blob.value().span(), 64);
-    auto off_str = immht::fb64::CreateAlignedVector64(
-        fbb64, std::as_bytes(std::span<const char>(arena_str.data(), arena_str.size())), 64);
-    auto off_hmm = immht::fb64::CreateAlignedVector64(fbb64, hmm_blob.value().span(), 64);
-    auto off_obj_tbl = immht::fb64::CreateAlignedVector64(fbb64, obj_blob.value().span(), 64);
+    auto off_idf = immht::fb64::CreateAlignedVector64(fbb64, idf_blob.value(), 64);
+    auto off_str = immht::fb64::CreateAlignedVector64(fbb64, arena_str, 64);
+    auto off_hmm = immht::fb64::CreateAlignedVector64(fbb64, hmm_blob.value(), 64);
+    auto off_obj_tbl = immht::fb64::CreateAlignedVector64(fbb64, obj_blob.value(), 64);
     auto off_obj_ar = immht::fb64::CreateAlignedVector64(
-        fbb64, std::as_bytes(std::span<const uint8_t>(obj_arena.data(), obj_arena.size())), 64);
+        fbb64, std::string_view(reinterpret_cast<const char*>(obj_arena.data()), obj_arena.size()), 64);
     auto off_tag = fbb64.CreateString("immht_fb64_archive_v1");
 
     auto tbl_start = fbb64.StartTable();
@@ -187,19 +185,19 @@ int main() {
     const auto* archive = flatbuffers::GetRoot<DictArchive64>(mapped);
     REQUIRE(std::string_view(archive->schema_tag()->c_str()) == "immht_fb64_archive_v1");
 
-    auto idf_span = immht::fb64::Vector64AsSpan(archive->idf_table());
-    auto hmm_span = immht::fb64::Vector64AsSpan(archive->hmm_table());
-    auto obj_span = immht::fb64::Vector64AsSpan(archive->obj_table());
-    REQUIRE((reinterpret_cast<uintptr_t>(idf_span.data()) % 64) == 0);
-    REQUIRE((reinterpret_cast<uintptr_t>(hmm_span.data()) % 64) == 0);
-    REQUIRE((reinterpret_cast<uintptr_t>(obj_span.data()) % 64) == 0);
+    auto idf_view_buf = immht::fb64::Vector64AsView(archive->idf_table());
+    auto hmm_view_buf = immht::fb64::Vector64AsView(archive->hmm_table());
+    auto obj_view_buf = immht::fb64::Vector64AsView(archive->obj_table());
+    REQUIRE((reinterpret_cast<uintptr_t>(idf_view_buf.data()) % 64) == 0);
+    REQUIRE((reinterpret_cast<uintptr_t>(hmm_view_buf.data()) % 64) == 0);
+    REQUIRE((reinterpret_cast<uintptr_t>(obj_view_buf.data()) % 64) == 0);
 
     auto idf_view =
-        immht::ImmutableMapView<uint64_t, double, immht::EngineType::kPtrFph>::Attach(idf_span);
+        immht::ImmutableMapView<uint64_t, double, immht::EngineType::kPtrFph>::Attach(idf_view_buf);
     auto hmm_view =
-        immht::ImmutableMapView<uint32_t, Emit4, immht::EngineType::kPtrFph>::Attach(hmm_span);
+        immht::ImmutableMapView<uint32_t, Emit4, immht::EngineType::kPtrFph>::Attach(hmm_view_buf);
     auto obj_view =
-        immht::ImmutableMapView<uint32_t, uint64_t, immht::EngineType::kCuckooTag8>::Attach(obj_span);
+        immht::ImmutableMapView<uint32_t, uint64_t, immht::EngineType::kCuckooTag8>::Attach(obj_view_buf);
     REQUIRE(idf_view.ok() && hmm_view.ok() && obj_view.ok());
     REQUIRE(idf_view.value().checksum() != 0);
     REQUIRE(hmm_view.value().checksum() != 0);

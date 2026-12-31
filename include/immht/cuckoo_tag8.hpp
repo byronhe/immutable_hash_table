@@ -9,6 +9,8 @@
 #include <cstring>
 #include <random>
 #include <span>
+#include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -45,7 +47,7 @@ public:
     static constexpr size_t kBucketCap = 8;
     using Accessor = ConstSlotAccessor<SlotKey, SlotVal, UseSoA>;
 
-    static StatusOr<CuckooTag8View> Attach(std::span<const std::byte> bytes) noexcept {
+    static StatusOr<CuckooTag8View> Attach(std::string_view bytes) noexcept {
         auto layout_res =
             validate_blob<SlotKey, SlotVal, EngineType::kCuckooTag8, UseSoA>(bytes);
         if (!layout_res) {
@@ -64,7 +66,7 @@ public:
         view.checksum_ = hdr.checksum;
         view.hash_id_ = static_cast<HashId>(hdr.hash_id);
 
-        const std::byte* base = bytes.data();
+        const char* base = bytes.data();
         view.tags_ = reinterpret_cast<const uint64_t*>(base + off.meta_or_tags_off);
         view.slots_.primary = base + off.primary_slots_off;
         if constexpr (UseSoA && !std::is_void_v<SlotVal>) {
@@ -253,7 +255,7 @@ public:
     static constexpr size_t kBucketCap = 8;
 
     template <class ItemRange, class KProj>
-    static StatusOr<AlignedBlob> Build(const ItemRange& items, const KProj& kproj,
+    static StatusOr<std::string> Build(const ItemRange& items, const KProj& kproj,
                                        double target_lf, uint64_t seed_base, HashId hash_id) {
         if (target_lf <= 0.0 || target_lf > 0.99) {
             return Status::Error(StatusCode::kInvalidArgument, "invalid CuckooTag8 load factor");
@@ -275,12 +277,8 @@ public:
         }
         const LayoutOffsets& off = layout_res.value();
 
-        AlignedBlob blob;
-        if (Status st = blob.allocate(static_cast<size_t>(off.total_bytes)); !st.ok()) {
-            return st;
-        }
-
-        std::byte* base = blob.data();
+        std::string blob(static_cast<size_t>(off.total_bytes), '\0');
+        char* base = blob.data();
         auto* tags = reinterpret_cast<uint64_t*>(base + off.meta_or_tags_off);
         MutableSlotAccessor<SlotKey, SlotVal, UseSoA> mslots;
         mslots.primary = base + off.primary_slots_off;

@@ -168,7 +168,7 @@ void bench_w4_4m(uint64_t& sink) {
         std::cerr << "W4 build failed: " << blob_res.status().message << "\n";
         std::exit(1);
     }
-    auto view = immht::ImmutableMapView<uint64_t, uint64_t, Engine>::Attach(blob_res.value().span()).value();
+    auto view = immht::ImmutableMapView<uint64_t, uint64_t, Engine>::Attach(blob_res.value()).value();
 
     // 100% verify hits and sampled misses before timing.
     for (size_t i = 0; i < Q; ++i) {
@@ -250,7 +250,7 @@ int main() {
                 auto t0 = Clock::now();
                 auto blob = immht::ImmutableMapBuilder<uint32_t, Emit4, E>::Build(hmm).value();
                 double bms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                auto view = immht::ImmutableMapView<uint32_t, Emit4, E>::Attach(blob.span()).value();
+                auto view = immht::ImmutableMapView<uint32_t, Emit4, E>::Attach(blob).value();
                 std::vector<double> hv, mv, xv;
                 for (int r = 0; r < 7; ++r) {
                     hv.push_back(measure_ns(hits.size(), 10, [&]() {
@@ -315,7 +315,7 @@ int main() {
                 auto t0 = Clock::now();
                 auto blob = immht::ImmutableMapBuilder<uint64_t, double, E>::Build(items, proj).value();
                 double bms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                auto view = immht::ImmutableMapView<uint64_t, double, E>::Attach(blob.span()).value();
+                auto view = immht::ImmutableMapView<uint64_t, double, E>::Attach(blob).value();
                 std::vector<double> hv, mv, xv;
                 for (int r = 0; r < 7; ++r) {
                     hv.push_back(measure_ns(hits.size(), 1, [&]() {
@@ -384,7 +384,7 @@ int main() {
                 auto t0 = Clock::now();
                 auto blob = immht::ImmutableSetBuilder<uint64_t, E>::Build(keys, proj).value();
                 double bms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                auto view = immht::ImmutableSetView<uint64_t, E>::Attach(blob.span()).value();
+                auto view = immht::ImmutableSetView<uint64_t, E>::Attach(blob).value();
                 std::vector<double> hv, mv, xv;
                 for (int r = 0; r < 7; ++r) {
                     hv.push_back(measure_ns(hits.size(), 500, [&]() {

@@ -383,7 +383,7 @@
 
 ## 5. 自包含静态哈希表二进制格式规范
 
-本库只定义**单张静态不可变哈希表自身**的自包含二进制布局, 不强加任何外层容器文件头 (`FileHeader` / `SectionEntry`). 该 64 字节对齐的连续字节块 (`Blob`) 可以直接裸写为独立文件, 也可以作为任意已有二进制文件 (例如 `DatTrie.hpp` 缓存文件) 的一段, 或嵌入 FlatBuffers `Vector64` 中, 调用方通过 `std::span<const std::byte>` 挂载即可.
+本库只定义**单张静态不可变哈希表自身**的自包含二进制布局, 不强加任何外层容器文件头 (`FileHeader` / `SectionEntry`). 该内部阵列 64 字节相对对齐的连续字节块 (`Blob`, 导出为 `std::string`) 可以直接裸写为独立文件, 也可以作为任意已有二进制文件 (例如 `DatTrie.hpp` 缓存文件) 的一段, 或嵌入 FlatBuffers `Vector64` 中, 调用方通过 `std::string_view` 零拷贝挂载即可.
 
 ### 5.1 哈希表 Blob 内存布局 (`TableHeader` + 引擎数组)
 
@@ -432,7 +432,7 @@
 
 - **零 Sentinel 全值域支持**: `PtrFph` 与 `CuckooTag8` 统一使用 1 字节指纹 `tag8(h) ∈ [1..255]` (`0` 专用于标识空槽). 因此 `SlotKey` 本身无需任何保留哨兵值, 天然支持完整 `2^32` / `2^64` 全值域, 也无需尾部 `sentinel_val` 或入口分支; 空表 (`num_items == 0`) 在 `find()` 入口判断或分配全零 1 槽 `meta[0] = 0` 即安全返回未命中.
 - **边界与全表摘要校验 (`Attach` 阶段一次性执行, 查询热路径零冗余分支)**:
-  1. 检查 `span.size() >= sizeof(TableHeader)` (128B) 且基址按 64 字节对齐 (`reinterpret_cast<uintptr_t>(base) % 64 == 0`).
+  1. 检查 `bytes.size() >= sizeof(TableHeader)` (128B) 且基址满足 `max(8, alignof(SlotVal))` 对齐要求 (`mmap` 页基址天然满足 64B 物理缓存行对齐; 内存中的 `std::string` 同样可直接挂载).
   2. 检查 `magic == "IMMHTB1\0"`、`version == 1`、`sizeof(TableHeader) <= total_bytes <= span.size()`.
   3. 无条件执行全表摘要校验: 以固定种子对 16B 对齐的 `[0x10..total_bytes)` 连续区间调用**单次** 64 位 `GxHash64`, 若与 `checksum` 不一致立即返回 `StatusCode::kChecksumMismatch`, 防止静默损坏进入查询阶段.
   4. 检查 `reserved0 == 0`、`reserved1[0..6] == 0`, 且 `engine_type`, `hash_id`, `key_size`, `val_size`, `flags & kSoA` 与模板实参严格匹配.
@@ -480,7 +480,7 @@ struct PackedStringRef {
 
 template <class Fn, class SlotKey>
 concept KeyProjector = requires(const Fn& fn, SlotKey handle) {
-    { fn(handle) }; // 例如返回 std::string_view, std::span<const std::byte>, 或 CustomStructView
+    { fn(handle) }; // 例如返回 std::string_view 或 uint64_t/uint32_t 整数视图
 };
 
 template <class Fn, class SlotVal>
@@ -492,7 +492,7 @@ concept ValueProjector = requires(const Fn& fn, const SlotVal& v) {
 ```
 
 - **Lambda 与 `std::function` 统一支持**. 视图类与查询方法模板参数直接约束 `KeyProjector` / `ValueProjector`. 传入无捕获或小捕获 `lambda` 时编译器完全内联 (零虚表, 零堆分配); 若调用方出于接口抽象需要传入 `std::function<std::string_view(uint64_t)>`, 同样自动满足 concept 约束.
-- **默认哈希分派**: 若 `QueryKey` 可隐式转换为 `std::string_view` 或 `std::span<const std::byte>`, 自动绑定 `HashId::kGxHash64`; 若为 `uint32_t` / `uint64_t` `SlotKey` 直接查询, 自动绑定 `HashId::kRapidMix64`.
+- **默认哈希分派**: 若 `QueryKey` 可隐式转换为 `std::string_view`, 自动绑定 `HashId::kGxHash64`; 若为 `uint32_t` / `uint64_t` `SlotKey` 直接查询, 自动绑定 `HashId::kRapidMix64`.
 
 ### 6.3 视图与构建器接口草图
 
@@ -500,9 +500,9 @@ concept ValueProjector = requires(const Fn& fn, const SlotVal& v) {
 template <SlotInt SlotKey, ValidSlotVal SlotVal = void, EngineType Engine = EngineType::kPtrFph>
 class ImmutableMapView {
 public:
-    // 边界与全表摘要校验并零拷贝挂载; table_bytes 可来自用户 mmap 任意区段或 FlatBuffers Vector64
+    // 边界与全表摘要校验并零拷贝挂载; table_bytes 可来自 std::string, mmap 区段或 FlatBuffers Vector64
     [[nodiscard]] static StatusOr<ImmutableMapView> Attach(
-        std::span<const std::byte> table_bytes) noexcept;
+        std::string_view table_bytes) noexcept;
 
     // 1) 直接整数键查询 (SlotVal != void 返回 const SlotVal*, SlotVal == void 返回 bool)
     [[nodiscard]] auto find(SlotKey key) const noexcept;
@@ -525,11 +525,11 @@ public:
 
 ```cpp
 // 用户自行通过 open(O_RDONLY) + mmap 或 FlatBuffers Vector64 获取两段只读视图:
-// std::span<const std::byte> table_bytes, std::span<const std::byte> string_arena
+// std::string_view table_bytes, std::string_view string_arena
 auto table = immht::ImmutableMapView<uint64_t, double>::Attach(table_bytes).value();
 
 // 1. 零开销 lambda 投影 (KeyHandle -> std::string_view)
-const char* arena_base = reinterpret_cast<const char*>(string_arena.data());
+const char* arena_base = string_arena.data();
 auto key_proj = [arena_base](uint64_t handle) noexcept -> std::string_view {
     return {arena_base + immht::PackedStringRef::offset(handle),
             immht::PackedStringRef::length(handle)};
@@ -588,7 +588,7 @@ root_type DictArchive64;
 
 #### 方式 B: 嵌入任意用户自定义 `mmap` 文件
 
-如 `cppjiebadat` 的 `DatTrie.hpp` 已有自定 `CacheFileHeader` + `DatMemElem[]` + `dat_array[]` 布局: 只需在用户文件格式中按 64 字节对齐追加本库导出的 `std::vector<std::byte>` 哈希表 Blob, 并记录其 `(offset, size)`; `mmap` 打开文件后截取对应 `std::span<const std::byte>` 传给 `ImmutableMapView::Attach(...)` 即可.
+如 `cppjiebadat` 的 `DatTrie.hpp` 已有自定 `CacheFileHeader` + `DatMemElem[]` + `dat_array[]` 布局: 只需在用户文件格式中按 64 字节对齐追加本库导出的 `std::string` 哈希表 Blob, 并记录其 `(offset, size)`; `mmap` 打开文件后截取对应 `std::string_view` 传给 `ImmutableMapView::Attach(...)` 即可.
 
 ---
 

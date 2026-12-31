@@ -24,7 +24,6 @@
 
 namespace {
 
-using immht::AlignedBlob;
 using immht::BuildOptions;
 using immht::EngineType;
 using immht::HashId;
@@ -258,7 +257,7 @@ void test_integer_maps_and_full_domain() {
         auto blob_res = ImmutableMapBuilder<uint32_t, uint64_t, Engine, Layout>::Build(empty);
         REQUIRE(blob_res.ok());
         auto view_res =
-            ImmutableMapView<uint32_t, uint64_t, Engine, Layout>::Attach(blob_res.value().span());
+            ImmutableMapView<uint32_t, uint64_t, Engine, Layout>::Attach(blob_res.value());
         REQUIRE(view_res.ok());
         REQUIRE(view_res.value().size() == 0);
         REQUIRE(view_res.value().checksum() != 0);
@@ -284,7 +283,7 @@ void test_integer_maps_and_full_domain() {
 
         auto blob_res = ImmutableMapBuilder<uint64_t, uint64_t, Engine, Layout>::Build(items);
         REQUIRE(blob_res.ok());
-        auto view_res = ImmutableMapView<uint64_t, uint64_t, Engine, Layout>::Attach(blob_res.value().span());
+        auto view_res = ImmutableMapView<uint64_t, uint64_t, Engine, Layout>::Attach(blob_res.value());
         REQUIRE(view_res.ok());
         const auto& view = view_res.value();
         REQUIRE(view.size() == n);
@@ -324,7 +323,7 @@ void test_integer_maps_and_full_domain() {
         }
         auto blob_res = ImmutableMapBuilder<uint32_t, Emit4, Engine, LayoutMode::kAuto>::Build(pod_items);
         REQUIRE(blob_res.ok());
-        auto view_res = ImmutableMapView<uint32_t, Emit4, Engine, LayoutMode::kAuto>::Attach(blob_res.value().span());
+        auto view_res = ImmutableMapView<uint32_t, Emit4, Engine, LayoutMode::kAuto>::Attach(blob_res.value());
         REQUIRE(view_res.ok());
         REQUIRE(view_res.value().is_soa());
         for (const auto& [k, v] : pod_items) {
@@ -339,7 +338,7 @@ void test_integer_maps_and_full_domain() {
         std::vector<uint32_t> keys{0u, 1u, 42u, std::numeric_limits<uint32_t>::max()};
         auto blob_res = ImmutableSetBuilder<uint32_t, Engine>::Build(keys);
         REQUIRE(blob_res.ok());
-        auto view_res = ImmutableSetView<uint32_t, Engine>::Attach(blob_res.value().span());
+        auto view_res = ImmutableSetView<uint32_t, Engine>::Attach(blob_res.value());
         REQUIRE(view_res.ok());
         REQUIRE(view_res.value().is_soa());
         for (uint32_t k : keys) REQUIRE(view_res.value().find(k) == true);
@@ -369,14 +368,14 @@ void test_projected_strings_and_mmap() {
 
     auto blob_res = ImmutableMapBuilder<uint64_t, double, Engine>::Build(items, lambda_proj);
     REQUIRE(blob_res.ok());
-    const AlignedBlob& blob = blob_res.value();
+    const std::string& blob = blob_res.value();
 
     // Persist blob to temp file and verify real mmap(PROT_READ, MAP_SHARED) round-trip.
     char tmpl[] = "/tmp/immht_test_XXXXXX";
     int fd = ::mkstemp(tmpl);
     REQUIRE(fd >= 0);
     ::close(fd);
-    REQUIRE(blob.write_to_file(tmpl).ok());
+    REQUIRE(immht::write_blob_to_file(tmpl, blob).ok());
 
     int rfd = ::open(tmpl, O_RDONLY);
     REQUIRE(rfd >= 0);
@@ -386,7 +385,7 @@ void test_projected_strings_and_mmap() {
     REQUIRE(mapped != MAP_FAILED);
 
     auto view_res = ImmutableMapView<uint64_t, double, Engine>::Attach(
-        std::span<const std::byte>(static_cast<const std::byte*>(mapped), static_cast<size_t>(st.st_size)));
+        std::string_view(static_cast<const char*>(mapped), static_cast<size_t>(st.st_size)));
     REQUIRE(view_res.ok());
     const auto& view = view_res.value();
     REQUIRE(view.hash_id() == HashId::kGxHash64);
@@ -426,33 +425,34 @@ void test_corrupt_attach_and_duplicate_direct() {
     std::vector<std::pair<uint64_t, uint64_t>> items{{10, 1}, {20, 2}, {30, 3}};
     auto blob_res = ImmutableMapBuilder<uint64_t, uint64_t, EngineType::kPtrFph>::Build(items);
     REQUIRE(blob_res.ok());
-    const AlignedBlob& good = blob_res.value();
+    const std::string& good = blob_res.value();
 
     using ViewT = ImmutableMapView<uint64_t, uint64_t, EngineType::kPtrFph>;
-    REQUIRE(ViewT::Attach(good.span().subspan(8)).status().code == StatusCode::kUnalignedBuffer);
-    REQUIRE(ViewT::Attach(good.span().first(32)).status().code == StatusCode::kBufferTooSmall);
+    REQUIRE(ViewT::Attach(std::string_view(good).substr(1)).status().code == StatusCode::kUnalignedBuffer);
+    REQUIRE(ViewT::Attach(std::string_view(good).substr(0, 32)).status().code == StatusCode::kBufferTooSmall);
 
     auto mutate_raw_and_expect = [&](auto mutator, StatusCode expected) {
-        AlignedBlob bad;
-        REQUIRE(bad.allocate(good.size()).ok());
-        std::memcpy(bad.data(), good.data(), good.size());
-        auto* hdr = reinterpret_cast<TableHeader*>(bad.data());
-        mutator(hdr);
-        auto res = ViewT::Attach(bad.span());
+        std::string bad = good;
+        TableHeader hdr{};
+        std::memcpy(&hdr, bad.data(), sizeof(TableHeader));
+        mutator(&hdr);
+        std::memcpy(bad.data(), &hdr, sizeof(TableHeader));
+        auto res = ViewT::Attach(bad);
         REQUIRE(!res.ok() && res.status().code == expected);
     };
 
     auto mutate_signed_and_expect = [&](auto mutator, StatusCode expected) {
-        AlignedBlob bad;
-        REQUIRE(bad.allocate(good.size()).ok());
-        std::memcpy(bad.data(), good.data(), good.size());
-        auto* hdr = reinterpret_cast<TableHeader*>(bad.data());
-        mutator(hdr);
-        if (hdr->total_bytes >= sizeof(TableHeader) && hdr->total_bytes <= bad.size()) {
-            hdr->checksum = immht::compute_table_checksum(
-                bad.span().first(static_cast<size_t>(hdr->total_bytes)));
+        std::string bad = good;
+        TableHeader hdr{};
+        std::memcpy(&hdr, bad.data(), sizeof(TableHeader));
+        mutator(&hdr);
+        std::memcpy(bad.data(), &hdr, sizeof(TableHeader));
+        if (hdr.total_bytes >= sizeof(TableHeader) && hdr.total_bytes <= bad.size()) {
+            hdr.checksum = immht::compute_table_checksum(
+                std::string_view(bad).substr(0, static_cast<size_t>(hdr.total_bytes)));
+            std::memcpy(bad.data(), &hdr, sizeof(TableHeader));
         }
-        auto res = ViewT::Attach(bad.span());
+        auto res = ViewT::Attach(bad);
         REQUIRE(!res.ok() && res.status().code == expected);
     };
 
@@ -493,23 +493,22 @@ void test_corrupt_attach_and_duplicate_direct() {
                              StatusCode::kCorruptLayout);
     mutate_signed_and_expect([&](TableHeader* h) { h->total_bytes = good.size() - 64; }, StatusCode::kCorruptLayout);
 
-    // Truncated span
-    REQUIRE(ViewT::Attach(good.span().first(good.size() - 64)).status().code == StatusCode::kBufferTooSmall);
+    // Truncated view
+    REQUIRE(ViewT::Attach(std::string_view(good).substr(0, good.size() - 64)).status().code ==
+            StatusCode::kBufferTooSmall);
 
     // Unconditional full-table checksum catches payload corruption on both engines
     auto test_payload_verify = [&](auto tag_engine) {
         constexpr EngineType E = decltype(tag_engine)::value;
         auto b = ImmutableMapBuilder<uint64_t, uint64_t, E>::Build(items);
         REQUIRE(b.ok());
-        AlignedBlob tampered;
-        REQUIRE(tampered.allocate(b.value().size()).ok());
-        std::memcpy(tampered.data(), b.value().data(), b.value().size());
+        std::string tampered = b.value();
 
         using V = ImmutableMapView<uint64_t, uint64_t, E>;
-        REQUIRE(V::Attach(b.value().span()).ok());
+        REQUIRE(V::Attach(b.value()).ok());
 
-        tampered.data()[sizeof(TableHeader)] ^= std::byte{0x01};
-        auto full_res = V::Attach(tampered.span());
+        tampered[sizeof(TableHeader)] = static_cast<char>(tampered[sizeof(TableHeader)] ^ 0x01);
+        auto full_res = V::Attach(tampered);
         REQUIRE(!full_res.ok() && full_res.status().code == StatusCode::kChecksumMismatch);
     };
     test_payload_verify(std::integral_constant<EngineType, EngineType::kPtrFph>{});

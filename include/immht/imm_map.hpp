@@ -6,6 +6,8 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -77,7 +79,7 @@ public:
 
     /// Validates headers/alignment/bounds and full-table checksum, attaching zero-copy to user bytes.
     [[nodiscard]] static StatusOr<ImmutableMapView> Attach(
-        std::span<const std::byte> table_bytes) noexcept {
+        std::string_view table_bytes) noexcept {
         auto res = ImplView::Attach(table_bytes);
         if (!res) {
             return res.status();
@@ -155,7 +157,7 @@ public:
     using ImplBuilder = typename detail::EngineTraits<SlotKey, SlotVal, Engine, kUseSoA>::Builder;
 
     /// Builds a direct integer Map blob.
-    [[nodiscard]] static StatusOr<AlignedBlob> Build(
+    [[nodiscard]] static StatusOr<std::string> Build(
         std::span<const std::pair<SlotKey, SlotVal>> items, BuildOptions opts = {})
         requires(!std::is_void_v<SlotVal>) {
         return Build(items, std::identity{}, opts);
@@ -163,7 +165,7 @@ public:
 
     /// Builds a projected Map blob (for external string/struct Arena keys).
     template <KeyProjector<SlotKey> KProj>
-    [[nodiscard]] static StatusOr<AlignedBlob> Build(
+    [[nodiscard]] static StatusOr<std::string> Build(
         std::span<const std::pair<SlotKey, SlotVal>> items, const KProj& kproj,
         BuildOptions opts = {})
         requires(!std::is_void_v<SlotVal>) {
@@ -173,7 +175,7 @@ public:
     }
 
     /// Builds a direct integer Set blob (SlotVal = void).
-    [[nodiscard]] static StatusOr<AlignedBlob> Build(std::span<const SlotKey> keys,
+    [[nodiscard]] static StatusOr<std::string> Build(std::span<const SlotKey> keys,
                                                      BuildOptions opts = {})
         requires(std::is_void_v<SlotVal>) {
         return Build(keys, std::identity{}, opts);
@@ -181,7 +183,7 @@ public:
 
     /// Builds a projected Set blob (SlotVal = void, external string/struct Arena keys).
     template <KeyProjector<SlotKey> KProj>
-    [[nodiscard]] static StatusOr<AlignedBlob> Build(std::span<const SlotKey> keys,
+    [[nodiscard]] static StatusOr<std::string> Build(std::span<const SlotKey> keys,
                                                      const KProj& kproj, BuildOptions opts = {})
         requires(std::is_void_v<SlotVal>) {
         using ProjectedT = std::invoke_result_t<const KProj&, SlotKey>;
@@ -191,7 +193,7 @@ public:
 
 private:
     template <class ItemRange, class KProj>
-    static StatusOr<AlignedBlob> build_impl(const ItemRange& items, const KProj& kproj,
+    static StatusOr<std::string> build_impl(const ItemRange& items, const KProj& kproj,
                                           BuildOptions opts, HashId hash_id) {
         if constexpr (Engine == EngineType::kPtrFph) {
             const double lf =

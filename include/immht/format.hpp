@@ -1,15 +1,15 @@
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <span>
+#include <string>
+#include <string_view>
 #include <type_traits>
-#include <vector>
 
 #include "immht/hash.hpp"
 #include "immht/status.hpp"
@@ -55,6 +55,16 @@ consteval uint16_t slot_val_size() noexcept {
     }
 }
 
+/// Minimum base pointer alignment required for safe unmasked typed access on attached memory.
+template <SlotInt SlotKey, ValidSlotVal SlotVal>
+consteval size_t required_base_alignment() noexcept {
+    size_t req = alignof(uint64_t);
+    if constexpr (!std::is_void_v<SlotVal>) {
+        req = std::max(req, alignof(SlotVal));
+    }
+    return req;
+}
+
 /// Resolves whether a type/layout combination uses Structure-of-Arrays (SoA).
 template <SlotInt SlotKey, ValidSlotVal SlotVal, LayoutMode Layout>
 consteval bool resolve_use_soa() noexcept {
@@ -71,7 +81,7 @@ consteval bool resolve_use_soa() noexcept {
 }
 
 /// Self-contained 128-byte header at offset 0 of every immutable hash table blob.
-struct alignas(64) TableHeader {
+struct TableHeader {
     uint8_t magic[8];
     uint64_t checksum;
     uint8_t version;
@@ -113,13 +123,13 @@ inline constexpr size_t kChecksumDataOffset = offsetof(TableHeader, version);
 static_assert(kChecksumDataOffset == 0x10);
 
 /// Computes single 64-bit GxHash64 digest over the contiguous range [0x10 .. blob.size()).
-[[nodiscard]] inline uint64_t compute_table_checksum(std::span<const std::byte> blob) noexcept {
-    const auto covered = blob.subspan(kChecksumDataOffset);
+[[nodiscard]] inline uint64_t compute_table_checksum(std::string_view blob) noexcept {
+    const auto covered = blob.substr(kChecksumDataOffset);
     return gxhash64_with_seed(covered.data(), covered.size(), kTableChecksumSeed);
 }
 
 /// Zeroes reserved fields, computes full-table checksum over [0x10..total_bytes), and writes TableHeader to base.
-inline void finalize_table_header(std::byte* base, TableHeader& hdr) noexcept {
+inline void finalize_table_header(char* base, TableHeader& hdr) noexcept {
     hdr.reserved0 = 0;
     for (uint64_t& r : hdr.reserved1) {
         r = 0;
@@ -127,7 +137,7 @@ inline void finalize_table_header(std::byte* base, TableHeader& hdr) noexcept {
     hdr.checksum = 0;
     std::memcpy(base, &hdr, sizeof(TableHeader));
     hdr.checksum =
-        compute_table_checksum(std::span<const std::byte>(base, static_cast<size_t>(hdr.total_bytes)));
+        compute_table_checksum(std::string_view(base, static_cast<size_t>(hdr.total_bytes)));
     std::memcpy(base + offsetof(TableHeader, checksum), &hdr.checksum, sizeof(hdr.checksum));
 }
 
@@ -294,14 +304,15 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
     return off;
 }
 
-/// Validates a serialized table span and verifies the full-table checksum before attaching.
+/// Validates a serialized table view and verifies the full-table checksum before attaching.
 template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
-[[nodiscard]] inline StatusOr<LayoutOffsets> validate_blob(std::span<const std::byte> bytes) noexcept {
+[[nodiscard]] inline StatusOr<LayoutOffsets> validate_blob(std::string_view bytes) noexcept {
     if (bytes.size() < sizeof(TableHeader)) {
         return Status::Error(StatusCode::kBufferTooSmall, "buffer smaller than 128-byte TableHeader");
     }
-    if ((reinterpret_cast<uintptr_t>(bytes.data()) & 63u) != 0) {
-        return Status::Error(StatusCode::kUnalignedBuffer, "table base pointer must be 64-byte aligned");
+    constexpr size_t kReqAlign = required_base_alignment<SlotKey, SlotVal>();
+    if ((reinterpret_cast<uintptr_t>(bytes.data()) & (kReqAlign - 1u)) != 0) {
+        return Status::Error(StatusCode::kUnalignedBuffer, "table base pointer violates alignment");
     }
 
     TableHeader hdr{};
@@ -319,7 +330,7 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
     if (hdr.total_bytes > bytes.size()) {
         return Status::Error(StatusCode::kBufferTooSmall, "buffer smaller than TableHeader total_bytes");
     }
-    if (compute_table_checksum(bytes.first(static_cast<size_t>(hdr.total_bytes))) != hdr.checksum) {
+    if (compute_table_checksum(bytes.substr(0, static_cast<size_t>(hdr.total_bytes))) != hdr.checksum) {
         return Status::Error(StatusCode::kChecksumMismatch, "full-table checksum mismatch");
     }
     if (hdr.reserved0 != 0) {
@@ -381,75 +392,17 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
     return off;
 }
 
-/// RAII owning 64-byte-aligned byte container produced by table builders.
-class AlignedBlob {
-public:
-    AlignedBlob() noexcept = default;
-    ~AlignedBlob() { std::free(ptr_); }
-
-    AlignedBlob(const AlignedBlob&) = delete;
-    AlignedBlob& operator=(const AlignedBlob&) = delete;
-
-    AlignedBlob(AlignedBlob&& other) noexcept : ptr_(other.ptr_), size_(other.size_) {
-        other.ptr_ = nullptr;
-        other.size_ = 0;
+/// Writes a serialized table blob to disk for direct mmap() loading.
+inline Status write_blob_to_file(const char* path, std::string_view blob) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return Status::Error(StatusCode::kInvalidArgument, "failed to open output file");
     }
-
-    AlignedBlob& operator=(AlignedBlob&& other) noexcept {
-        if (this != &other) {
-            std::free(ptr_);
-            ptr_ = other.ptr_;
-            size_ = other.size_;
-            other.ptr_ = nullptr;
-            other.size_ = 0;
-        }
-        return *this;
+    out.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+    if (!out.good()) {
+        return Status::Error(StatusCode::kBuildFailed, "failed while writing blob to file");
     }
-
-    /// Allocates zero-initialized memory rounded up to a 64-byte multiple.
-    Status allocate(size_t n) noexcept {
-        uint64_t padded = 0;
-        if (!checked_align_up_64(n == 0 ? 64u : n, padded) || padded > SIZE_MAX) {
-            return Status::Error(StatusCode::kCorruptLayout, "allocation size overflow");
-        }
-        void* p = std::aligned_alloc(64, static_cast<size_t>(padded));
-        if (!p) {
-            return Status::Error(StatusCode::kBuildFailed, "aligned_alloc failed");
-        }
-        std::memset(p, 0, static_cast<size_t>(padded));
-        std::free(ptr_);
-        ptr_ = static_cast<std::byte*>(p);
-        size_ = static_cast<size_t>(padded);
-        return Status::Ok();
-    }
-
-    [[nodiscard]] std::byte* data() noexcept { return ptr_; }
-    [[nodiscard]] const std::byte* data() const noexcept { return ptr_; }
-    [[nodiscard]] size_t size() const noexcept { return size_; }
-
-    [[nodiscard]] std::span<std::byte> mutable_span() noexcept { return {ptr_, size_}; }
-    [[nodiscard]] std::span<const std::byte> span() const noexcept { return {ptr_, size_}; }
-
-    [[nodiscard]] std::vector<std::byte> to_vector() const {
-        return std::vector<std::byte>(ptr_, ptr_ + size_);
-    }
-
-    /// Writes the raw aligned table blob to disk for direct mmap() loading.
-    Status write_to_file(const char* path) const {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            return Status::Error(StatusCode::kInvalidArgument, "failed to open output file");
-        }
-        out.write(reinterpret_cast<const char*>(ptr_), static_cast<std::streamsize>(size_));
-        if (!out.good()) {
-            return Status::Error(StatusCode::kBuildFailed, "failed while writing blob to file");
-        }
-        return Status::Ok();
-    }
-
-private:
-    std::byte* ptr_ = nullptr;
-    size_t size_ = 0;
-};
+    return Status::Ok();
+}
 
 }  // namespace immht

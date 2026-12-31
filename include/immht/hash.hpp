@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -264,11 +263,7 @@ using AesBlock = uint8x16_t;
 
 /// Trait identifying byte-slice / string-like query keys routed to HashId::kGxHash64.
 template <class Q>
-concept ByteSliceKey =
-    std::convertible_to<const Q&, std::string_view> ||
-    std::convertible_to<const Q&, std::span<const std::byte>> ||
-    std::convertible_to<const Q&, std::span<const uint8_t>> ||
-    std::convertible_to<const Q&, std::span<const char>>;
+concept ByteSliceKey = std::convertible_to<const Q&, std::string_view>;
 
 /// Dispatches the compile-time default HashId for a given QueryKey type.
 template <class Q>
@@ -280,26 +275,17 @@ template <class Q>
     }
 }
 
-/// Evaluates the table hash on any supported QueryKey (u32, u64, string_view, span).
+/// Evaluates the table hash on any supported QueryKey (u32, u64, string_view).
 template <class Q>
 [[nodiscard]] IMMHT_ALWAYS_INLINE uint64_t hash_query_key(const Q& q, uint64_t seed = 0) noexcept {
     using Decayed = std::remove_cvref_t<Q>;
     if constexpr (std::same_as<Decayed, uint32_t> || std::same_as<Decayed, uint64_t>) {
         return rapid_mix64(static_cast<uint64_t>(q), seed);
-    } else if constexpr (std::convertible_to<const Q&, std::string_view>) {
-        std::string_view sv = q;
-        return gxhash64_with_seed(sv.data(), sv.size(), seed);
-    } else if constexpr (std::convertible_to<const Q&, std::span<const std::byte>>) {
-        std::span<const std::byte> sp = q;
-        return gxhash64_with_seed(sp.data(), sp.size(), seed);
-    } else if constexpr (std::convertible_to<const Q&, std::span<const uint8_t>>) {
-        std::span<const uint8_t> sp = q;
-        return gxhash64_with_seed(sp.data(), sp.size(), seed);
     } else {
-        static_assert(std::convertible_to<const Q&, std::span<const char>>,
-                      "Unsupported QueryKey type: expected uint32_t, uint64_t, string_view, or byte span");
-        std::span<const char> sp = q;
-        return gxhash64_with_seed(sp.data(), sp.size(), seed);
+        static_assert(std::convertible_to<const Q&, std::string_view>,
+                      "Unsupported QueryKey type: expected uint32_t, uint64_t, or std::string_view");
+        const std::string_view sv = q;
+        return gxhash64_with_seed(sv.data(), sv.size(), seed);
     }
 }
 
