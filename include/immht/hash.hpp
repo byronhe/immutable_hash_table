@@ -28,6 +28,12 @@
 
 namespace immht {
 
+#if defined(__SIZEOF_INT128__)
+__extension__ using uint128_t = unsigned __int128;
+#else
+#error "immht requires 128-bit integer support (__int128)"
+#endif
+
 /// 64-bit hash function persisted in TableHeader.hash_func.
 enum class HashFunc : uint8_t {
     kRapidMix64 = 1,
@@ -85,8 +91,7 @@ template <class T>
 concept ByteSlice = std::convertible_to<const T&, std::string_view>;
 
 [[nodiscard]] IMMHT_ALWAYS_INLINE uint64_t fastrange64(uint64_t hash, uint64_t range) noexcept {
-    __extension__ using u128 = unsigned __int128;
-    return static_cast<uint64_t>((static_cast<u128>(hash) * static_cast<u128>(range)) >> 64);
+    return static_cast<uint64_t>((static_cast<uint128_t>(hash) * static_cast<uint128_t>(range)) >> 64);
 }
 
 [[nodiscard]] constexpr uint8_t tag8(uint64_t h) noexcept {
@@ -96,6 +101,13 @@ concept ByteSlice = std::convertible_to<const T&, std::string_view>;
 
 [[nodiscard]] IMMHT_ALWAYS_INLINE uint64_t rapid_mix64(uint64_t x, uint64_t seed = 0) noexcept {
     return ::rapid_mix(x ^ seed ^ rapid_secret[0], rapid_secret[1]);
+}
+
+[[nodiscard]] IMMHT_ALWAYS_INLINE uint64_t rapid_mix128(uint128_t x, uint64_t seed = 0) noexcept {
+    const uint64_t lo = static_cast<uint64_t>(x);
+    const uint64_t hi = static_cast<uint64_t>(x >> 64);
+    const uint64_t m = ::rapid_mix(lo ^ seed ^ rapid_secret[0], rapid_secret[1]);
+    return ::rapid_mix(m ^ hi ^ rapid_secret[2], rapid_secret[3]);
 }
 
 [[nodiscard]] IMMHT_ALWAYS_INLINE uint64_t rapidhash64_with_seed(const void* data, size_t len,
@@ -138,9 +150,12 @@ template <class Key>
     if constexpr (std::same_as<Decayed, uint32_t> || std::same_as<Decayed, uint64_t>) {
         (void)func;
         return rapid_mix64(static_cast<uint64_t>(key), seed);
+    } else if constexpr (std::same_as<Decayed, uint128_t>) {
+        (void)func;
+        return rapid_mix128(key, seed);
     } else {
         static_assert(std::convertible_to<const Key&, std::string_view>,
-                      "Unsupported Key type: expected uint32_t, uint64_t, or std::string_view");
+                      "Unsupported Key type: expected uint32_t, uint64_t, uint128_t, or std::string_view");
         const std::string_view sv = key;
 #if IMMHT_HAS_GXHASH
         if (func == HashFunc::kGxHash64) {

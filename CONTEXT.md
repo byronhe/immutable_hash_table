@@ -28,7 +28,7 @@ _Avoid_: LayoutMode
 A single fixed-width storage position in a Table holding one `SlotKey` and an optional fixed-size value.
 
 **SlotKey**:
-The fixed-width unsigned integer (`uint32_t` or `uint64_t`) physically stored inside each occupied Slot.
+The fixed-width unsigned integer (`uint32_t`, `uint64_t`, or `immht::uint128_t`) physically stored inside each occupied Slot.
 _Avoid_: KeyHandle, SlotInt
 
 **Key**:

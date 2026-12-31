@@ -12,7 +12,7 @@
 | `Blob` | 连续无指针的自包含二进制数据块 (`Binary Large Object`). |
 | `Arena` | 紧凑只读字节缓冲池, 连续存放变长字符串或序列化对象, 哈希表槽位仅存其偏移句柄. |
 | `KV` | 键值对 (`Key-Value`). |
-| `SlotKey` / `Value` | 物理写入 `Slot` 中的整数键 (`uint32_t` 或 `uint64_t`) 与值 (`uint32_t`, `uint64_t`, `void` 或定长 `POD` 结构体). |
+| `SlotKey` / `Value` | 物理写入 `Slot` 中的整数键 (`uint32_t`, `uint64_t` 或 `immht::uint128_t`) 与值 (`uint32_t`, `uint64_t`, `void` 或定长 `POD` 结构体). |
 | `Key` | 传入 `find()` 并送入 `HashFunc` 计算的逻辑键 (直接表中 `Key == SlotKey`, 外部词典表中通过 `KeyOf` 从 `Arena` 还原为 `std::string_view`). |
 | `KeyOf` | 可调用对象, 将 `SlotKey` 映射为逻辑 `Key` (直接整型表默认为 `std::identity`). |
 | `TableKind` / `HashFunc` / `Layout` | 三项正交设计轴: 哈希表算法 (`kPtrFph`, `kCuckoo`), 散列函数 (`kRapidMix64`, `kRapidHash64`, `kGxHash64`), 槽存储排布 (`kAuto`, `kAoS`, `kSoA`). |
@@ -72,7 +72,7 @@
 ### 1.1 核心约束与功能范围
 
 - **平台与工具链约束**. 目标平台限定为 **Linux x86-64** (`-march=haswell -maes`, 或本机 `-march=native -mtune=znver2` 以规避 KVM 下 `g++ 12.3.1` 误探测为 `bdver4` 的问题) 与 **macOS aarch64/arm64** (Apple Silicon, ARMv8 AES + NEON, 128B 缓存行, 16KB 内存页). 两平台均假定硬件 AES 指令可用.
-- **键值类型与定长小结构体**. 物理槽键 `SlotKey` 支持 `uint32_t` 与 `uint64_t` (全值域 `2^32` / `2^64`, 不保留隐式禁用键); 物理槽值 `SlotVal` 支持 `uint32_t`, `uint64_t`, `void` (`ImmutableSetView`), 以及任意固定大小的 `trivially_copyable` POD 结构体 (例如 `struct Emit4 { float p[4]; }` 16B).
+- **键值类型与定长小结构体**. 物理槽键 `SlotKey` 支持 `uint32_t`, `uint64_t` 与 `immht::uint128_t` (全值域 `2^32` / `2^64` / `2^128`, 不保留隐式禁用键); 物理槽值 `SlotVal` 支持 `uint32_t`, `uint64_t`, `void` (`ImmutableSetView`), 以及任意固定大小的 `trivially_copyable` POD 结构体 (例如 `struct Emit4 { float p[4]; }` 16B).
 - **外部对象与字符串投影**. 通过模板参数与 C++20 concepts 接收用户传入的 `lambda` 或 `std::function`, 将 `SlotKey` / `SlotVal` 映射为 `std::string_view` 或自定义结构体视图, 例如把 64 位 `KeyHandle` 打包为 `(offset << 16) | len` 后指向外部只读数据区段. 查询阶段直接对 `QueryKey` 计算哈希, 仅在指纹命中后触发投影与精确比较.
 - **容器解耦与 FlatBuffers `offset64` (>2GB) 支持**. 本设计只定义自包含的 64 字节对齐哈希表二进制块格式 (`TableHeader` 128B + 引擎数组), 不绑定特定外层文件头; 该哈希表块可裸存为独立文件, 也可嵌入用户已有二进制格式或 `FlatBuffers` (v25.9.23) 的 `Vector64` (>2GB) 字段中.
 - **优先目标**. 第一优先级为极限 `find` 查询延迟与吞吐 (命中, 未命中, 混合读写); 第二优先级为高装载因子 (`0.95`–`0.96`) 下的紧凑内存占用.
@@ -418,7 +418,7 @@
 | `0x10` | 1 | `version` | 格式版本号 (`1`) |
 | `0x11` | 1 | `table_kind` | `1 = kPtrFph`, `2 = kCuckoo` |
 | `0x12` | 1 | `hash_func` | `1 = kRapidMix64`, `2 = kRapidHash64` (`rapidhashNano_withSeed`), `3 = kGxHash64` |
-| `0x13` | 1 | `key_size` | `4` (`uint32_t`) 或 `8` (`uint64_t`) |
+| `0x13` | 1 | `key_size` | `4` (`uint32_t`), `8` (`uint64_t`) 或 `16` (`immht::uint128_t`) |
 | `0x14` | 2 | `val_size` | `0` (Set), `4` (`u32`), `8` (`u64`), 或定长 POD 结构体字节数 (如 `Emit4` 为 `16`) |
 | `0x16` | 1 | `flags` | bit 0: `kSoA`, bit 1: `kLittleEndian (1)` |
 | `0x17` | 1 | `reserved0` | 保留置 `0` |
@@ -450,7 +450,7 @@
 
 | 术语 | 含义与类型 | 选用理由 |
 | --- | --- | --- |
-| **`SlotKey`** (物理槽键) | 实际写入哈希表主槽中的整数 (`uint32_t` 或 `uint64_t`) | 直接对应槽位存储空间与 `key_size` 字段, 语义比 `StoredKey` 更贴合扁平内存布局 |
+| **`SlotKey`** (物理槽键) | 实际写入哈希表主槽中的整数 (`uint32_t`, `uint64_t` 或 `immht::uint128_t`) | 直接对应槽位存储空间与 `key_size` 字段, 语义比 `StoredKey` 更贴合扁平内存布局 |
 | **`Value`** (物理槽值) | 实际写入哈希表主槽中的 `uint32_t`, `uint64_t`, `void` 或定长 POD 结构体 (如 `Emit4`) | 与 `SlotKey` 成对, 涵盖内联定长结构与外部偏移句柄两种用法 |
 | **`Key`** (逻辑键) | 传入 `find()` 并送入 `HashFunc` 计算的逻辑键 (直接表中等于 `SlotKey`; 外部表中为 `std::string_view` 等视图) | 清晰区分“被哈希与判等的逻辑对象”和“槽内保存的物理整数”, 无需引入 `QueryKey`/`ByteSliceKey` |
 | **`KeyOf`** (键提取器) | 可调用对象 `KeyOf<Fn, SlotKey>`, 将 `SlotKey` 映射为 `Key` (直接表默认 `std::identity`) | 对齐 C++ 容器惯例, 把直接查找与外部 `Arena` 查找统一为同一条代码路径 |
@@ -465,7 +465,8 @@ enum class HashFunc  : uint8_t { kRapidMix64 = 1, kRapidHash64 = 2, kGxHash64 = 
 enum class Layout    : uint8_t { kAuto = 0, kAoS = 1, kSoA = 2 };
 
 template <class T>
-concept SlotKeyType = std::same_as<T, uint32_t> || std::same_as<T, uint64_t>;
+concept SlotKeyType =
+    std::same_as<T, uint32_t> || std::same_as<T, uint64_t> || std::same_as<T, uint128_t>;
 
 template <class T>
 concept SlotValueType = std::is_void_v<T> ||
@@ -496,7 +497,7 @@ struct BuildOptions {
 ```
 
 - **Lambda 与 `std::function` 统一支持**. 视图类与查询方法模板参数直接约束 `KeyOf`. 传入无捕获或小捕获 `lambda` 时编译器完全内联 (零虚表, 零堆分配); 若调用方出于接口抽象需要传入 `std::function<std::string_view(uint64_t)>`, 同样自动满足 concept 约束.
-- **默认哈希分派**: 若 `Key` 可隐式转换为 `std::string_view` 且未显式指定 `BuildOptions::hash_func`, 由 `cpu_supports_aes()` 自动选取 `HashFunc::kGxHash64` 或 `HashFunc::kRapidHash64`; 若为 `uint32_t` / `uint64_t`, 自动选取 `HashFunc::kRapidMix64`.
+- **默认哈希分派**: 若 `Key` 可隐式转换为 `std::string_view` 且未显式指定 `BuildOptions::hash_func`, 由 `cpu_supports_aes()` 自动选取 `HashFunc::kGxHash64` 或 `HashFunc::kRapidHash64`; 若为 `uint32_t` / `uint64_t` / `immht::uint128_t`, 自动选取 `HashFunc::kRapidMix64`.
 
 ### 6.3 视图与构建器接口草图
 

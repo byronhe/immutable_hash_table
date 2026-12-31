@@ -35,7 +35,8 @@ inline constexpr uint64_t kTableChecksumSeed = 0x696d6d68745f636bull;
 
 /// Physical fixed-width integer stored in each Slot.
 template <class T>
-concept SlotKeyType = std::same_as<T, uint32_t> || std::same_as<T, uint64_t>;
+concept SlotKeyType =
+    std::same_as<T, uint32_t> || std::same_as<T, uint64_t> || std::same_as<T, uint128_t>;
 
 /// Value stored in each Slot (void for Set views, or trivially copyable POD <= 65535B).
 template <class T>

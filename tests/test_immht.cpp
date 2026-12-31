@@ -35,6 +35,16 @@ using immht::PackedStringRef;
 using immht::StatusCode;
 using immht::TableHeader;
 using immht::TableKind;
+using immht::uint128_t;
+
+constexpr uint128_t make_u128(uint64_t hi, uint64_t lo) noexcept {
+    return (uint128_t{hi} << 64) | uint128_t{lo};
+}
+constexpr uint128_t kU128Max = ~uint128_t{0};
+
+static_assert(immht::SlotKeyType<uint128_t>);
+static_assert(immht::SlotValueType<uint128_t>);
+static_assert(sizeof(uint128_t) == 16 && alignof(uint128_t) == 16);
 
 #define REQUIRE(cond)                                                                      \
     do {                                                                                   \
@@ -115,21 +125,40 @@ void test_hash_primitives_and_page_boundary() {
 
     const std::string_view sample = "immutable_hash_table";
     const uint64_t rmix = immht::detail::rapid_mix64(0xdeadbeefcafebabeull, 0);
+    const uint64_t rmix128 =
+        immht::detail::rapid_mix128(make_u128(0x0123456789abcdefull, 0xdeadbeefcafebabeull), 0);
     const uint64_t rhash = immht::detail::rapidhash64_with_seed(sample.data(), sample.size(), 0);
     REQUIRE(rmix == 0x8baba357dd5be006ull);
+    REQUIRE(rmix128 == 0x0087888dc3e9a459ull);
     REQUIRE(rhash == 0xf640c198edc411a6ull);
+
+    // Check rapid_mix128 sensitivity to lo, hi, seed, and rapid_secret[0] zero-absorption guard.
+    REQUIRE(immht::detail::rapid_mix128(make_u128(1, 2), 0) !=
+            immht::detail::rapid_mix128(make_u128(1, 3), 0));
+    REQUIRE(immht::detail::rapid_mix128(make_u128(1, 2), 0) !=
+            immht::detail::rapid_mix128(make_u128(4, 2), 0));
+    REQUIRE(immht::detail::rapid_mix128(make_u128(1, 2), 0) !=
+            immht::detail::rapid_mix128(make_u128(1, 2), 9));
+    REQUIRE(immht::detail::rapid_mix128(make_u128(1, ::rapid_secret[0]), 0) !=
+            immht::detail::rapid_mix128(make_u128(2, ::rapid_secret[0]), 0));
+
 #if IMMHT_HAS_GXHASH
     if (immht::cpu_supports_aes()) {
         const uint64_t ghash = immht::detail::gxhash64_with_seed(sample.data(), sample.size(), 0);
         REQUIRE(ghash == 0x366218723a563d1cull);
-        std::printf("  [golden] rapid_mix64=0x%016llx, rapidhashNano64=0x%016llx, gxhash64=0x%016llx\n",
-                    static_cast<unsigned long long>(rmix), static_cast<unsigned long long>(rhash),
-                    static_cast<unsigned long long>(ghash));
+        std::printf(
+            "  [golden] rapid_mix64=0x%016llx, rapid_mix128=0x%016llx, rapidhashNano64=0x%016llx, "
+            "gxhash64=0x%016llx\n",
+            static_cast<unsigned long long>(rmix), static_cast<unsigned long long>(rmix128),
+            static_cast<unsigned long long>(rhash), static_cast<unsigned long long>(ghash));
     } else
 #endif
     {
-        std::printf("  [golden] rapid_mix64=0x%016llx, rapidhashNano64=0x%016llx (AES disabled)\n",
-                    static_cast<unsigned long long>(rmix), static_cast<unsigned long long>(rhash));
+        std::printf(
+            "  [golden] rapid_mix64=0x%016llx, rapid_mix128=0x%016llx, rapidhashNano64=0x%016llx "
+            "(AES disabled)\n",
+            static_cast<unsigned long long>(rmix), static_cast<unsigned long long>(rmix128),
+            static_cast<unsigned long long>(rhash));
     }
 }
 
@@ -418,6 +447,269 @@ void test_corrupt_attach_and_duplicate_direct() {
     REQUIRE(!d2.ok() && d2.status().code == StatusCode::kDuplicateKey);
 }
 
+template <TableKind Kind>
+void test_uint128_tables() {
+    // 1. Empty N = 0 tables (Map<u128, u64> and Set<u128>)
+    {
+        std::vector<std::pair<uint128_t, uint64_t>> empty_map;
+        auto m_res = ImmutableMapBuilder<uint128_t, uint64_t, Kind>::Build(empty_map);
+        REQUIRE(m_res.ok());
+        auto m_view = ImmutableMapView<uint128_t, uint64_t, Kind>::Attach(m_res.value());
+        REQUIRE(m_view.ok() && m_view.value().size() == 0);
+        REQUIRE(m_view.value().find(uint128_t{0}) == nullptr);
+        REQUIRE(m_view.value().find(kU128Max) == nullptr);
+
+        std::vector<uint128_t> empty_set;
+        auto s_res = ImmutableSetBuilder<uint128_t, Kind>::Build(empty_set);
+        REQUIRE(s_res.ok());
+        auto s_view = ImmutableSetView<uint128_t, Kind>::Attach(s_res.value());
+        REQUIRE(s_view.ok() && s_view.value().size() == 0);
+        REQUIRE(s_view.value().find(uint128_t{0}) == false);
+        REQUIRE(s_view.value().find(kU128Max) == false);
+    }
+
+    // 2. Boundary uint128_t keys across N = {1, 2, 17, 1278, 20000} in both Auto (SoA) and AoS
+    auto run_u128_u64 = [&]<Layout TableLayout>(bool expected_soa) {
+        const std::array<uint128_t, 7> kBoundaryKeys{
+            uint128_t{0},
+            uint128_t{1},
+            kU128Max,
+            kU128Max - 1,
+            make_u128(1, 0),
+            make_u128(0, ~0ull),
+            make_u128(~0ull, 0),
+        };
+        for (size_t n : {size_t{1}, size_t{2}, size_t{17}, size_t{1278}, size_t{20000}}) {
+            std::vector<std::pair<uint128_t, uint64_t>> items;
+            items.reserve(n);
+            for (size_t i = 0; i < n && i < kBoundaryKeys.size(); ++i) {
+                items.push_back({kBoundaryKeys[i], 1000ull + i});
+            }
+            for (size_t i = items.size(); i < n; ++i) {
+                const uint128_t k =
+                    make_u128(0x1111000000000000ull + i, (i * 0x9e3779b97f4a7c15ull) ^ 0x5555ull);
+                items.push_back({k, 100000ull + i * 7});
+            }
+
+            auto tbl_res = ImmutableMapBuilder<uint128_t, uint64_t, Kind, TableLayout>::Build(items);
+            REQUIRE(tbl_res.ok());
+            auto view_res =
+                ImmutableMapView<uint128_t, uint64_t, Kind, TableLayout>::Attach(tbl_res.value());
+            REQUIRE(view_res.ok());
+            const auto& view = view_res.value();
+            REQUIRE(view.size() == n);
+            REQUIRE(view.is_soa() == expected_soa);
+
+            std::vector<uint128_t> queries;
+            queries.reserve(n * 2);
+            for (const auto& [k, v] : items) {
+                const uint64_t* got = view.find(k);
+                REQUIRE(got != nullptr && *got == v);
+                queries.push_back(k);
+            }
+            for (size_t i = 0; i < n; ++i) {
+                const uint128_t miss_k = make_u128(0x2222000000000000ull + i, i * 17 + 3);
+                REQUIRE(view.find(miss_k) == nullptr);
+                queries.push_back(miss_k);
+            }
+
+            view.find_batch(std::span<const uint128_t>(queries), [&](size_t idx, const uint64_t* v) {
+                if (idx < n) {
+                    REQUIRE(v != nullptr && *v == items[idx].second);
+                } else {
+                    REQUIRE(v == nullptr);
+                }
+            });
+        }
+    };
+    run_u128_u64.template operator()<Layout::kAuto>(true);
+    run_u128_u64.template operator()<Layout::kAoS>(false);
+
+    // 3. Map<uint128_t, uint128_t> in Layout::kAuto (AoS) and Layout::kSoA
+    auto run_u128_u128 = [&]<Layout TableLayout>(bool expected_soa) {
+        std::vector<std::pair<uint128_t, uint128_t>> items;
+        items.push_back({uint128_t{0}, make_u128(0xaaaaull, 0xbbbbull)});
+        items.push_back({kU128Max, make_u128(~0ull, 42ull)});
+        for (uint64_t i = 2; i < 1000; ++i) {
+            items.push_back({make_u128(i, i * 31), make_u128(i * 99, i + 7)});
+        }
+        auto tbl_res = ImmutableMapBuilder<uint128_t, uint128_t, Kind, TableLayout>::Build(items);
+        REQUIRE(tbl_res.ok());
+        auto view_res =
+            ImmutableMapView<uint128_t, uint128_t, Kind, TableLayout>::Attach(tbl_res.value());
+        REQUIRE(view_res.ok());
+        const auto& view = view_res.value();
+        REQUIRE(view.is_soa() == expected_soa);
+
+        std::vector<uint128_t> queries;
+        queries.reserve(items.size() + 256);
+        for (const auto& [k, v] : items) {
+            const uint128_t* got = view.find(k);
+            REQUIRE(got != nullptr && *got == v);
+            queries.push_back(k);
+        }
+        for (uint64_t i = 0; i < 256; ++i) {
+            const uint128_t miss_k = make_u128(0xdead0000ull + i, i);
+            REQUIRE(view.find(miss_k) == nullptr);
+            queries.push_back(miss_k);
+        }
+        view.find_batch(std::span<const uint128_t>(queries), [&](size_t idx, const uint128_t* v) {
+            if (idx < items.size()) {
+                REQUIRE(v != nullptr && *v == items[idx].second);
+            } else {
+                REQUIRE(v == nullptr);
+            }
+        });
+    };
+    run_u128_u128.template operator()<Layout::kAuto>(false);
+    run_u128_u128.template operator()<Layout::kSoA>(true);
+
+    // 4. Map<uint128_t, Emit4> (Layout::kAuto -> SoA since alignof(uint128_t)=16 != alignof(Emit4)=4)
+    {
+        std::vector<std::pair<uint128_t, Emit4>> pod_items;
+        pod_items.push_back({uint128_t{0}, Emit4{{1.0f, 2.0f, 3.0f, 4.0f}}});
+        pod_items.push_back({kU128Max, Emit4{{-1e30f, 0.5f, -2.5f, 9.0f}}});
+        for (uint64_t i = 10; i < 1200; ++i) {
+            pod_items.push_back(
+                {make_u128(i ^ 0x1234ull, i * 2654435761ull), Emit4{{static_cast<float>(i), -1.0f, 2.0f, 3.0f}}});
+        }
+        auto tbl_res = ImmutableMapBuilder<uint128_t, Emit4, Kind, Layout::kAuto>::Build(pod_items);
+        REQUIRE(tbl_res.ok());
+        auto view_res = ImmutableMapView<uint128_t, Emit4, Kind, Layout::kAuto>::Attach(tbl_res.value());
+        REQUIRE(view_res.ok());
+        REQUIRE(view_res.value().is_soa());
+        for (const auto& [k, v] : pod_items) {
+            const Emit4* got = view_res.value().find(k);
+            REQUIRE(got != nullptr && *got == v);
+        }
+        REQUIRE(view_res.value().find(make_u128(9999, 7)) == nullptr);
+    }
+
+    // 5. Set<uint128_t> (Value = void, SoA), verifying find and find_batch
+    {
+        std::vector<uint128_t> keys{uint128_t{0}, uint128_t{1}, make_u128(1, 0), kU128Max};
+        for (uint64_t i = 0; i < 500; ++i) {
+            keys.push_back(make_u128(0x33330000ull + i, i * 131 + 5));
+        }
+        auto tbl_res = ImmutableSetBuilder<uint128_t, Kind>::Build(keys);
+        REQUIRE(tbl_res.ok());
+        auto view_res = ImmutableSetView<uint128_t, Kind>::Attach(tbl_res.value());
+        REQUIRE(view_res.ok());
+        const auto& view = view_res.value();
+        REQUIRE(view.is_soa());
+
+        std::vector<uint128_t> queries = keys;
+        for (uint64_t i = 0; i < 100; ++i) {
+            const uint128_t miss_k = make_u128(0x44440000ull + i, i);
+            REQUIRE(view.find(miss_k) == false);
+            queries.push_back(miss_k);
+        }
+        view.find_batch(std::span<const uint128_t>(queries), [&](size_t idx, bool found) {
+            REQUIRE(found == (idx < keys.size()));
+        });
+    }
+
+    // 6. SlotKey = uint128_t with KeyOf -> std::string_view (64-bit offset in high word, length in low word)
+    {
+        std::string arena;
+        std::vector<std::string> words;
+        std::vector<std::pair<uint128_t, uint32_t>> items;
+        for (uint32_t i = 0; i < 1000; ++i) {
+            std::string w = "u128_key_" + std::to_string(i) + "_arena_payload";
+            const uint64_t off = arena.size();
+            arena.append(w);
+            const uint128_t slot_key = make_u128(off, w.size());
+            items.push_back({slot_key, i * 3 + 1});
+            words.push_back(std::move(w));
+        }
+        const char* arena_ptr = arena.data();
+        auto key_of = [arena_ptr](uint128_t sk) noexcept -> std::string_view {
+            return {arena_ptr + static_cast<uint64_t>(sk >> 64), static_cast<size_t>(static_cast<uint64_t>(sk))};
+        };
+
+        auto run_str_hash = [&](HashFunc hf) {
+            BuildOptions opts;
+            opts.hash_func = hf;
+            auto tbl_res = ImmutableMapBuilder<uint128_t, uint32_t, Kind>::Build(items, key_of, opts);
+            REQUIRE(tbl_res.ok());
+            auto view_res = ImmutableMapView<uint128_t, uint32_t, Kind>::Attach(tbl_res.value());
+            REQUIRE(view_res.ok());
+            REQUIRE(view_res.value().hash_func() == hf);
+            for (size_t i = 0; i < words.size(); ++i) {
+                const uint32_t* v = view_res.value().find(std::string_view(words[i]), key_of);
+                REQUIRE(v != nullptr && *v == items[i].second);
+            }
+            REQUIRE(view_res.value().find(std::string_view("u128_missing"), key_of) == nullptr);
+        };
+        run_str_hash(HashFunc::kRapidHash64);
+#if IMMHT_HAS_GXHASH
+        if (immht::cpu_supports_aes()) {
+            run_str_hash(HashFunc::kGxHash64);
+        }
+#endif
+    }
+
+    // 7. SlotKey = uint64_t with KeyOf -> uint128_t (external uint128_t Arena)
+    {
+        std::vector<uint128_t> arena{
+            uint128_t{0},
+            kU128Max,
+            make_u128(0x1122334455667788ull, 0x99aabbccddeeff00ull),
+        };
+        for (uint64_t i = 3; i < 600; ++i) {
+            arena.push_back(make_u128(i * 0x123456789ull, i ^ 0xdeadbeefull));
+        }
+        std::vector<std::pair<uint64_t, uint32_t>> items;
+        items.reserve(arena.size());
+        for (uint64_t i = 0; i < arena.size(); ++i) {
+            items.push_back({i, static_cast<uint32_t>(i * 11)});
+        }
+        auto key_of = [&](uint64_t idx) noexcept -> uint128_t { return arena[idx]; };
+        auto tbl_res = ImmutableMapBuilder<uint64_t, uint32_t, Kind>::Build(items, key_of);
+        REQUIRE(tbl_res.ok());
+        auto view_res = ImmutableMapView<uint64_t, uint32_t, Kind>::Attach(tbl_res.value());
+        REQUIRE(view_res.ok());
+        for (size_t i = 0; i < arena.size(); ++i) {
+            const uint32_t* v = view_res.value().find(arena[i], key_of);
+            REQUIRE(v != nullptr && *v == items[i].second);
+        }
+        REQUIRE(view_res.value().find(make_u128(0x77777777ull, 0x88888888ull), key_of) == nullptr);
+    }
+
+    // 8. Validation and error checks for uint128_t tables
+    {
+        std::vector<std::pair<uint128_t, uint64_t>> dup{{make_u128(1, 2), 10}, {kU128Max, 20}, {make_u128(1, 2), 30}};
+        auto dup_res = ImmutableMapBuilder<uint128_t, uint64_t, Kind>::Build(dup);
+        REQUIRE(!dup_res.ok() && dup_res.status().code == StatusCode::kDuplicateKey);
+
+        std::vector<std::pair<uint128_t, uint64_t>> valid{{uint128_t{1}, 10}, {make_u128(2, 3), 20}};
+        BuildOptions bad_opts;
+        bad_opts.hash_func = HashFunc::kRapidHash64;
+        auto bad_hf = ImmutableMapBuilder<uint128_t, uint64_t, Kind>::Build(valid, bad_opts);
+        REQUIRE(!bad_hf.ok() && bad_hf.status().code == StatusCode::kInvalidArgument);
+
+        auto good_tbl = ImmutableMapBuilder<uint128_t, uint64_t, Kind>::Build(valid);
+        REQUIRE(good_tbl.ok());
+
+        // key_size mismatch when attaching uint128_t table as uint64_t view
+        auto wrong_key =
+            ImmutableMapView<uint64_t, uint64_t, Kind, Layout::kSoA>::Attach(good_tbl.value());
+        REQUIRE(!wrong_key.ok() && wrong_key.status().code == StatusCode::kMetadataMismatch);
+
+        // 8-byte aligned (non-16-byte aligned) buffer must fail kUnalignedBuffer
+        alignas(16) std::vector<char> shifted(good_tbl.value().size() + 32, '\0');
+        char* aligned16 = shifted.data();
+        while ((reinterpret_cast<uintptr_t>(aligned16) & 15u) != 0) {
+            ++aligned16;
+        }
+        char* aligned8_only = aligned16 + 8;
+        std::memcpy(aligned8_only, good_tbl.value().data(), good_tbl.value().size());
+        auto unaligned_res = ImmutableMapView<uint128_t, uint64_t, Kind>::Attach(
+            std::string_view(aligned8_only, good_tbl.value().size()));
+        REQUIRE(!unaligned_res.ok() && unaligned_res.status().code == StatusCode::kUnalignedBuffer);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -444,6 +736,10 @@ int main() {
 
     std::puts("[test_immht] 5. Corrupt Attach bounds checks & duplicate rejection...");
     test_corrupt_attach_and_duplicate_direct();
+
+    std::puts("[test_immht] 6. uint128_t SlotKey & Key tables (PtrFph + Cuckoo)...");
+    test_uint128_tables<TableKind::kPtrFph>();
+    test_uint128_tables<TableKind::kCuckoo>();
 
     std::puts("[test_immht] ALL TESTS PASSED.");
     return 0;
