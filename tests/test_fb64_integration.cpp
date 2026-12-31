@@ -111,15 +111,18 @@ int main() {
     REQUIRE(idf_blob.ok());
 
 #if IMMHT_HAS_GXHASH
-    immht::BuildOptions idf_gx_opts;
-    idf_gx_opts.hash_id = immht::HashId::kGxHash64;
-    auto idf_gx_blob =
-        immht::ImmutableMapBuilder<uint64_t, double, immht::EngineType::kPtrFph>::Build(
-            idf_items, idf_proj, idf_gx_opts);
-    REQUIRE(idf_gx_blob.ok());
-    auto idf_gx_view =
-        immht::ImmutableMapView<uint64_t, double, immht::EngineType::kPtrFph>::Attach(idf_gx_blob.value());
-    REQUIRE(idf_gx_view.ok() && idf_gx_view.value().hash_id() == immht::HashId::kGxHash64);
+    if (immht::cpu_supports_aes()) {
+        immht::BuildOptions idf_gx_opts;
+        idf_gx_opts.hash_id = immht::HashId::kGxHash64;
+        auto idf_gx_blob =
+            immht::ImmutableMapBuilder<uint64_t, double, immht::EngineType::kPtrFph>::Build(
+                idf_items, idf_proj, idf_gx_opts);
+        REQUIRE(idf_gx_blob.ok());
+        auto idf_gx_view =
+            immht::ImmutableMapView<uint64_t, double, immht::EngineType::kPtrFph>::Attach(
+                idf_gx_blob.value());
+        REQUIRE(idf_gx_view.ok() && idf_gx_view.value().hash_id() == immht::HashId::kGxHash64);
+    }
 #endif
 
     // 2. Build HMM Emit4 map (PtrFph, auto SoA)

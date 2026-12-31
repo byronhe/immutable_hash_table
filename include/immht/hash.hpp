@@ -10,10 +10,14 @@
 
 #include <rapidhash.h>
 
-#if !defined(IMMHT_DISABLE_GXHASH) && \
-    (defined(__AES__) || defined(__ARM_FEATURE_CRYPTO) || defined(__aarch64__))
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(__ARM_NEON) || \
+    defined(__ARM_NEON__)
 #define IMMHT_HAS_GXHASH 1
 #include <gxhash.h>
+#if defined(__linux__) && defined(__aarch64__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 #else
 #define IMMHT_HAS_GXHASH 0
 #endif
@@ -78,26 +82,48 @@ enum class HashId : uint8_t {
 }
 #endif
 
-/// Returns true if hash_id is a valid persisted hash function supported in this build.
-[[nodiscard]] constexpr bool hash_id_supported_on_platform(HashId id) noexcept {
+/// Returns true if the host CPU supports hardware AES acceleration at runtime (or enabled in build).
+[[nodiscard]] inline bool cpu_supports_aes() noexcept {
+#if !IMMHT_HAS_GXHASH
+    return false;
+#elif defined(__x86_64__) || defined(_M_X64)
+    static const bool supported = []() noexcept {
+#if defined(__GNUC__) && !defined(__clang__)
+        __builtin_cpu_init();
+#endif
+        return __builtin_cpu_supports("aes") != 0;
+    }();
+    return supported;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    return true;
+#elif defined(__linux__) && defined(__aarch64__)
+    static const bool supported = []() noexcept {
+        return (::getauxval(AT_HWCAP) & HWCAP_AES) != 0;
+    }();
+    return supported;
+#elif defined(__ARM_FEATURE_CRYPTO)
+    return true;
+#else
+    return false;
+#endif
+}
+
+/// Returns true if hash_id is a valid persisted hash function supported on this host CPU.
+[[nodiscard]] inline bool hash_id_supported_on_platform(HashId id) noexcept {
     switch (id) {
         case HashId::kRapidMix64:
         case HashId::kRapidHash64:
             return true;
         case HashId::kGxHash64:
-            return IMMHT_HAS_GXHASH != 0;
+            return cpu_supports_aes();
         default:
             return false;
     }
 }
 
-/// Returns the default string/byte-slice hash for the current build configuration.
-[[nodiscard]] constexpr HashId default_string_hash_id() noexcept {
-#if IMMHT_HAS_GXHASH
-    return HashId::kGxHash64;
-#else
-    return HashId::kRapidHash64;
-#endif
+/// Returns the default string/byte-slice hash chosen via runtime hardware AES detection.
+[[nodiscard]] inline HashId default_string_hash_id() noexcept {
+    return cpu_supports_aes() ? HashId::kGxHash64 : HashId::kRapidHash64;
 }
 
 /// Trait identifying byte-slice / string-like query keys.
@@ -106,7 +132,7 @@ concept ByteSliceKey = std::convertible_to<const Q&, std::string_view>;
 
 /// Dispatches the default HashId for a given QueryKey type.
 template <class Q>
-[[nodiscard]] constexpr HashId default_hash_id_for_query() noexcept {
+[[nodiscard]] inline HashId default_hash_id_for_query() noexcept {
     if constexpr (ByteSliceKey<Q>) {
         return default_string_hash_id();
     } else {
@@ -114,10 +140,10 @@ template <class Q>
     }
 }
 
-/// Evaluates hash_id on QueryKey (u32, u64, or std::string_view), zero-branch when CompileTimeId != kAuto.
-template <HashId CompileTimeId = HashId::kAuto, class Q>
-[[nodiscard]] IMMHT_ALWAYS_INLINE uint64_t hash_query_key_with_id(
-    const Q& q, uint64_t seed, [[maybe_unused]] HashId runtime_id) noexcept {
+/// Evaluates hash_id on QueryKey (uint32_t, uint64_t, or std::string_view).
+template <class Q>
+[[nodiscard]] IMMHT_ALWAYS_INLINE uint64_t hash_query_key_with_id(const Q& q, uint64_t seed,
+                                                                  HashId hash_id) noexcept {
     using Decayed = std::remove_cvref_t<Q>;
     if constexpr (std::same_as<Decayed, uint32_t> || std::same_as<Decayed, uint64_t>) {
         return rapid_mix64(static_cast<uint64_t>(q), seed);
@@ -125,31 +151,21 @@ template <HashId CompileTimeId = HashId::kAuto, class Q>
         static_assert(std::convertible_to<const Q&, std::string_view>,
                       "Unsupported QueryKey type: expected uint32_t, uint64_t, or std::string_view");
         const std::string_view sv = q;
-        if constexpr (CompileTimeId == HashId::kRapidHash64) {
-            return rapidhash64_with_seed(sv.data(), sv.size(), seed);
-        } else if constexpr (CompileTimeId == HashId::kGxHash64) {
 #if IMMHT_HAS_GXHASH
+        if (hash_id == HashId::kGxHash64) {
             return gxhash64_with_seed(sv.data(), sv.size(), seed);
-#else
-            static_assert(CompileTimeId != HashId::kGxHash64,
-                          "HashId::kGxHash64 requires AES support (build without IMMHT_DISABLE_GXHASH)");
-            return 0;
-#endif
-        } else {
-#if IMMHT_HAS_GXHASH
-            if (runtime_id == HashId::kGxHash64) {
-                return gxhash64_with_seed(sv.data(), sv.size(), seed);
-            }
-#endif
-            return rapidhash64_with_seed(sv.data(), sv.size(), seed);
         }
+#else
+        (void)hash_id;
+#endif
+        return rapidhash64_with_seed(sv.data(), sv.size(), seed);
     }
 }
 
 /// Evaluates default hash for QueryKey with seed = 0 (or custom seed).
 template <class Q>
 [[nodiscard]] IMMHT_ALWAYS_INLINE uint64_t hash_query_key(const Q& q, uint64_t seed = 0) noexcept {
-    return hash_query_key_with_id<HashId::kAuto>(q, seed, default_hash_id_for_query<Q>());
+    return hash_query_key_with_id(q, seed, default_hash_id_for_query<Q>());
 }
 
 }  // namespace immht

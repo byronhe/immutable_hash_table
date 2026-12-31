@@ -53,19 +53,18 @@ struct BuildOptions {
 
 namespace detail {
 
-template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA,
-          HashId CompileTimeHash = HashId::kAuto>
+template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
 struct EngineTraits;
 
-template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA, HashId CompileTimeHash>
-struct EngineTraits<SlotKey, SlotVal, EngineType::kPtrFph, UseSoA, CompileTimeHash> {
-    using View = PtrFphView<SlotKey, SlotVal, UseSoA, CompileTimeHash>;
+template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA>
+struct EngineTraits<SlotKey, SlotVal, EngineType::kPtrFph, UseSoA> {
+    using View = PtrFphView<SlotKey, SlotVal, UseSoA>;
     using Builder = PtrFphBuilder<SlotKey, SlotVal, UseSoA>;
 };
 
-template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA, HashId CompileTimeHash>
-struct EngineTraits<SlotKey, SlotVal, EngineType::kCuckooTag8, UseSoA, CompileTimeHash> {
-    using View = CuckooTag8View<SlotKey, SlotVal, UseSoA, CompileTimeHash>;
+template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA>
+struct EngineTraits<SlotKey, SlotVal, EngineType::kCuckooTag8, UseSoA> {
+    using View = CuckooTag8View<SlotKey, SlotVal, UseSoA>;
     using Builder = CuckooTag8Builder<SlotKey, SlotVal, UseSoA>;
 };
 
@@ -93,12 +92,12 @@ template <class ProjectedT>
 
 /// Zero-copy read-only view over an attached static hash table blob.
 template <SlotInt SlotKey, ValidSlotVal SlotVal = void, EngineType Engine = EngineType::kPtrFph,
-          LayoutMode Layout = LayoutMode::kAuto, HashId CompileTimeHash = HashId::kAuto>
+          LayoutMode Layout = LayoutMode::kAuto>
 class ImmutableMapView {
 public:
     static constexpr bool kUseSoA = resolve_use_soa<SlotKey, SlotVal, Layout>();
     using ImplView =
-        typename detail::EngineTraits<SlotKey, SlotVal, Engine, kUseSoA, CompileTimeHash>::View;
+        typename detail::EngineTraits<SlotKey, SlotVal, Engine, kUseSoA>::View;
 
     /// Validates headers/alignment/bounds and full-table checksum, attaching zero-copy to user bytes.
     [[nodiscard]] static StatusOr<ImmutableMapView> Attach(
@@ -168,9 +167,8 @@ private:
 };
 
 /// Read-only Set view alias (SlotVal = void, SoA layout).
-template <SlotInt SlotKey, EngineType Engine = EngineType::kPtrFph,
-          HashId CompileTimeHash = HashId::kAuto>
-using ImmutableSetView = ImmutableMapView<SlotKey, void, Engine, LayoutMode::kSoA, CompileTimeHash>;
+template <SlotInt SlotKey, EngineType Engine = EngineType::kPtrFph>
+using ImmutableSetView = ImmutableMapView<SlotKey, void, Engine, LayoutMode::kSoA>;
 
 /// Offline builder producing serialized std::string blobs for ImmutableMapView / ImmutableSetView.
 template <SlotInt SlotKey, ValidSlotVal SlotVal = void, EngineType Engine = EngineType::kPtrFph,

@@ -208,8 +208,8 @@
 为保持代码极简并实现全库 100% header-only 免 LTO 满血内联, 字符串哈希基于上游 `rapidhash.h` 与转为纯头文件的 `gxhash.h`, 正式库收敛保留 **3 个哈希函数**:
 
 1. **整数键专用 (`HashId::kRapidMix64 = 1`)**: 直接调用上游 `rapidhash.h` 的 `rapid_mix(k ^ seed ^ rapid_secret[0], rapid_secret[1])`. 在 L2 驻留整数表 (W1) 中凭借无跨域 GPR 乘法 (`mulx` on x86-64, `mul`+`umulh` on arm64) 击败 `aesenc_u64_2r` (Miss 延迟 `3.46` vs `7.44 ns`, 领先 **2.15 倍**; Hit `6.56` vs `7.33 ns`), 且两条平台指令输出严格比特一致.
-2. **可移植与无 AES 字节切片/字符串哈希 (`HashId::kRapidHash64 = 2`)**: 直接调用上游 `rapidhash.h` 的 `rapidhashNano_withSeed(data, len, seed)`. 纯 GPR 64x64->128 位乘法混合, 针对绝大多数 `<512B` 词典/实体短字符串优化 (相比宽循环版 `rapidhash_withSeed` 在 `idf.utf8` 快约 `0.4–1.3 ns/key`), 无 AES 指令依赖 (`--aes=n` / `-mno-aes` 正常可用), 并且是 x86-64 与 arm64 跨平台共享二进制词典的推荐选项. `TableHeader::checksum` 全表多 MB 摘要则单独采用 `rapidhash_withSeed` (112B 宽循环).
-3. **硬件 AES 字符串加速哈希 (`HashId::kGxHash64 = 3`)**: 将上游 `smhasher/gxhash.{h,c}` 合并为命名空间 `gxhash::` 封装的纯内联头文件 `third_party/gxhash.h` (`IMMHT_HAS_GXHASH == 1` 时默认启用). 无需依赖 LTO 即可在 `find()` 热路径内联执行, 并带有 `GXHASH_UNDER_ASAN` 红区回退与 ARM64 C++ 显式向量转换. 需注意 `gxhash64` 接受 `int len` 上限, 因此**跨架构共享或无 AES 硬件场景**应显式指定 `HashId::kRapidHash64`.
+2. **可移植与无 AES 字节切片/字符串哈希 (`HashId::kRapidHash64 = 2`)**: 直接调用上游 `rapidhash.h` 的 `rapidhashNano_withSeed(data, len, seed)`. 纯 GPR 64x64->128 位乘法混合, 针对绝大多数 `<512B` 词典/实体短字符串优化 (相比宽循环版 `rapidhash_withSeed` 在 `idf.utf8` 快约 `0.4–1.3 ns/key`), 无 AES 指令依赖 (`-mno-aes` 或无 AES 宿主机正常可用), 并且是 x86-64 与 arm64 跨平台共享二进制词典的推荐选项. `TableHeader::checksum` 全表多 MB 摘要则单独采用 `rapidhash_withSeed` (112B 宽循环).
+3. **硬件 AES 字符串加速哈希 (`HashId::kGxHash64 = 3`)**: 将上游 `smhasher/gxhash.{h,c}` 合并为纯内联头文件 `third_party/gxhash.h` (x86-64 统一采用 128-bit AES-NI 并标注 `__attribute__((target("aes")))`, ARM64 Linux 标注 `target("+crypto")`). 无需在头文件中用 `#ifdef __AES__` 裁剪分支, 从而保证开启或关闭 `-maes` 编译的不同 `.cpp` 链接进同一个二进制时类型与符号完全一致 (**零 ODR 冲突**, 且 `-maes` 编译单元仍可完全内联执行); `Build()` 与 `Attach()` 通过运行期 `cpu_supports_aes()` 检测宿主硬件 AES 能力 (若宿主机不支持硬件 AES, 则 `Build()` 默认选 `kRapidHash64`, `Attach()` 遇到 `kGxHash64` 返回 `StatusCode::kMetadataMismatch`).
 4. **强制位域隔离不变量**: `fastrange64(h, M) = ((unsigned __int128)h * M) >> 64` 消耗哈希值**最高位** `[64 - log2(M) .. 63]`. 因此任何 8 位指纹 `tag8(h)` **必须**取低 8 位 (`uint8_t t = h & 0xFF; return t ? t : 1;`), 若错用 `h >> 56`, 将导致同桶键的 `tag8` 高度重合 (本次原型实测初期即因此出现组内平均 10–48 次冗余键比较, 修正后降至 1.02–1.07 次).
 
 ### 3.6 Linux x86-64 与 macOS aarch64/arm64 跨平台兼容设计
@@ -498,7 +498,8 @@ concept ValueProjector = requires(const Fn& fn, const SlotVal& v) {
 ### 6.3 视图与构建器接口草图
 
 ```cpp
-template <SlotInt SlotKey, ValidSlotVal SlotVal = void, EngineType Engine = EngineType::kPtrFph>
+template <SlotInt SlotKey, ValidSlotVal SlotVal = void, EngineType Engine = EngineType::kPtrFph,
+          LayoutMode Layout = LayoutMode::kAuto>
 class ImmutableMapView {
 public:
     // 边界与全表摘要校验并零拷贝挂载; table_bytes 可来自 std::string, mmap 区段或 FlatBuffers Vector64
@@ -624,7 +625,7 @@ root_type DictArchive64;
 
 ```text
 immutable_hash_table/
-├── xmake.lua                     # C++20 header-only; 支持 --aes=y/n 开关 (默认开启 gxhash, 关闭时使用纯 GPR -mno-aes)
+├── xmake.lua                     # C++20 header-only; x86_64/arm64 通过 target("aes") 与运行期检测支持 GxHash64
 ├── third_party/
 │   ├── rapidhash.h               # 原版上游 rapidhash V3 (未经修改拷贝, key 用 rapidhashNano, checksum 用 rapidhash)
 │   └── gxhash.h                  # 基于 smhasher/gxhash.{h,c} 合并的 header-only inline C++20 版 (namespace gxhash)

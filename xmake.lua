@@ -11,12 +11,6 @@ option("native")
     set_description("Use -march=native (-mtune=znver2 on x86_64 Linux) instead of portable Haswell/ARMv8 baseline")
 option_end()
 
-option("aes")
-    set_default(true)
-    set_showmenu(true)
-    set_description("Enable hardware AES GxHash64 support via header-only third_party/gxhash.h")
-option_end()
-
 option("asan")
     set_default(false)
     set_showmenu(true)
@@ -27,17 +21,10 @@ target("immht")
     set_kind("headeronly")
     add_includedirs("include", {public = true})
     add_sysincludedirs("third_party", {public = true})
-    if has_config("aes") then
-        if is_arch("x86_64", "x64") then
-            add_cxflags("-maes", {public = true, force = true})
-        elseif is_arch("arm64", "aarch64") then
-            add_cxflags("-march=armv8-a+crypto", {public = true, force = true})
-        end
-    else
-        add_defines("IMMHT_DISABLE_GXHASH=1", {public = true})
-        if is_arch("x86_64", "x64") then
-            add_cxflags("-mno-aes", {public = true, force = true})
-        end
+    if is_arch("x86_64", "x64") then
+        add_cxflags("-maes", {public = true, force = true})
+    elseif is_arch("arm64", "aarch64") then
+        add_cxflags("-march=armv8-a+crypto", {public = true, force = true})
     end
 
 local function configure_immht_flags()
@@ -59,8 +46,6 @@ local function configure_immht_flags()
         else
             add_cxflags("-march=haswell", {force = true})
         end
-    elseif is_arch("arm64", "aarch64") and not has_config("aes") then
-        add_cxflags("-march=armv8-a", {force = true})
     end
 end
 
@@ -86,3 +71,20 @@ target("bench_immht")
     add_deps("immht")
     add_files("benchmarks/bench_immht.cpp")
     configure_immht_flags()
+
+if is_arch("x86_64", "x64") then
+    target("test_mixed_march")
+        set_kind("binary")
+        add_includedirs("include")
+        add_sysincludedirs("third_party")
+        add_cxflags("-Wall", "-Wextra", "-Wpedantic", {force = true})
+        if is_mode("release") then
+            add_cxflags("-O3", "-DNDEBUG", {force = true})
+        end
+        if has_config("asan") then
+            add_cxflags("-fsanitize=address,undefined", "-fno-omit-frame-pointer", {force = true})
+            add_ldflags("-fsanitize=address,undefined", {force = true})
+        end
+        add_files("tests/test_mixed_march_aes.cpp", {cxflags = {"-march=haswell", "-maes"}})
+        add_files("tests/test_mixed_march_noaes.cpp", {cxflags = {"-march=x86-64", "-mno-aes"}})
+end

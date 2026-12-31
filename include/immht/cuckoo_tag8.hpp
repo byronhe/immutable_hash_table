@@ -41,7 +41,7 @@ namespace detail {
 }
 
 /// Zero-copy read-only view for EngineType::kCuckooTag8 (2-choice 8-slot buckets, SWAR Meta8).
-template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA, HashId CompileTimeHash = HashId::kAuto>
+template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA>
 class CuckooTag8View {
 public:
     static constexpr size_t kBucketCap = 8;
@@ -49,7 +49,7 @@ public:
 
     static StatusOr<CuckooTag8View> Attach(std::string_view bytes) noexcept {
         auto validated_res =
-            validate_blob<SlotKey, SlotVal, EngineType::kCuckooTag8, UseSoA, CompileTimeHash>(bytes);
+            validate_blob<SlotKey, SlotVal, EngineType::kCuckooTag8, UseSoA>(bytes);
         if (!validated_res) {
             return validated_res.status();
         }
@@ -113,7 +113,7 @@ public:
     template <class QueryKey, class KProj>
     [[nodiscard]] inline auto find_projected(const QueryKey& query,
                                              const KProj& kproj) const noexcept {
-        const uint64_t h = hash_query_key_with_id<CompileTimeHash>(query, seed_, hash_id_);
+        const uint64_t h = hash_query_key_with_id(query, seed_, hash_id_);
         const auto [b1, b2, t] = cuckoo_locate(h, num_buckets_, seed_);
 
         uint64_t m1 = swar_match(tags_[b1], t);
@@ -214,8 +214,7 @@ public:
                 }
             }
             if (step < n) {
-                const uint64_t h =
-                    hash_query_key_with_id<CompileTimeHash>(queries[step], seed_, hash_id_);
+                const uint64_t h = hash_query_key_with_id(queries[step], seed_, hash_id_);
                 const auto [b1, b2, t] = cuckoo_locate(h, num_buckets_, seed_);
                 ring[step % Lookahead] = Pending{b1, b2, t};
                 prefetch_bucket(b1);
@@ -351,7 +350,7 @@ public:
                 }
 
                 const auto q = kproj(k);
-                uint64_t cur_h = hash_query_key_with_id<HashId::kAuto>(q, seed, hash_id);
+                uint64_t cur_h = hash_query_key_with_id(q, seed, hash_id);
                 auto [b1, b2, t] = cuckoo_locate(cur_h, num_buckets, seed);
 
                 if (check_dup_in_bucket(b1, cur_h, t, q) || check_dup_in_bucket(b2, cur_h, t, q)) {

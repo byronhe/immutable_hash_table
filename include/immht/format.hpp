@@ -311,8 +311,7 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
 }
 
 /// Validates a serialized table view and verifies the full-table checksum before attaching.
-template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA,
-          HashId CompileTimeHash = HashId::kAuto>
+template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
 [[nodiscard]] inline StatusOr<ValidatedBlob> validate_blob(std::string_view bytes) noexcept {
     if (bytes.size() < sizeof(TableHeader)) {
         return Status::Error(StatusCode::kBufferTooSmall, "buffer smaller than 128-byte TableHeader");
@@ -354,11 +353,6 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA,
     const HashId file_hash_id = static_cast<HashId>(hdr.hash_id);
     if (!hash_id_supported_on_platform(file_hash_id)) {
         return Status::Error(StatusCode::kMetadataMismatch, "unsupported or disabled hash_id");
-    }
-    if constexpr (CompileTimeHash != HashId::kAuto) {
-        if (file_hash_id != CompileTimeHash) {
-            return Status::Error(StatusCode::kMetadataMismatch, "compile-time hash_id mismatch");
-        }
     }
     if (hdr.key_size != sizeof(SlotKey)) {
         return Status::Error(StatusCode::kMetadataMismatch, "key_size mismatch");

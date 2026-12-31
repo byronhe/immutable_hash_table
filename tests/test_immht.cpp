@@ -74,11 +74,13 @@ void test_hash_primitives_and_page_boundary() {
     REQUIRE(immht::rapidhash64_with_seed(data.data(), 128, 7) !=
             immht::rapidhash64_bulk_with_seed(data.data(), 128, 7));
 #if IMMHT_HAS_GXHASH
-    REQUIRE(immht::gxhash64_with_seed(nullptr, 0, 0) == immht::gxhash64_with_seed("", 0, 0));
-    REQUIRE(immht::gxhash64_with_seed(data.data(), 256, 1) !=
-            immht::gxhash64_with_seed(data.data(), 256, 2));
-    REQUIRE(immht::gxhash64_with_seed(data.data(), 1024, 3) ==
-            ::gxhash::gxhash64(data.data(), 1024, 3u));
+    if (immht::cpu_supports_aes()) {
+        REQUIRE(immht::gxhash64_with_seed(nullptr, 0, 0) == immht::gxhash64_with_seed("", 0, 0));
+        REQUIRE(immht::gxhash64_with_seed(data.data(), 256, 1) !=
+                immht::gxhash64_with_seed(data.data(), 256, 2));
+        REQUIRE(immht::gxhash64_with_seed(data.data(), 1024, 3) ==
+                ::gxhash::gxhash64(data.data(), 1024, 3u));
+    }
 #endif
 
     // Exercise page-end reads next to a PROT_NONE guard page to prove partial loads never fault.
@@ -96,9 +98,11 @@ void test_hash_primitives_and_page_boundary() {
         const uint64_t r_heap = immht::rapidhash64_with_seed(tail_ptr, len, 0x9e3779b97f4a7c15ull);
         REQUIRE(r_tail == r_heap);
 #if IMMHT_HAS_GXHASH
-        const uint64_t g_tail = immht::gxhash64_with_seed(tail_ptr, len, 0x9e3779b97f4a7c15ull);
-        std::vector<uint8_t> copy(tail_ptr, tail_ptr + len);
-        REQUIRE(g_tail == immht::gxhash64_with_seed(copy.data(), len, 0x9e3779b97f4a7c15ull));
+        if (immht::cpu_supports_aes()) {
+            const uint64_t g_tail = immht::gxhash64_with_seed(tail_ptr, len, 0x9e3779b97f4a7c15ull);
+            std::vector<uint8_t> copy(tail_ptr, tail_ptr + len);
+            REQUIRE(g_tail == immht::gxhash64_with_seed(copy.data(), len, 0x9e3779b97f4a7c15ull));
+        }
 #endif
     }
     ::munmap(mem, 2 * page_sz);
@@ -109,15 +113,18 @@ void test_hash_primitives_and_page_boundary() {
     REQUIRE(rmix == 0x8baba357dd5be006ull);
     REQUIRE(rhash == 0xf640c198edc411a6ull);
 #if IMMHT_HAS_GXHASH
-    const uint64_t ghash = immht::gxhash64_with_seed(sample.data(), sample.size(), 0);
-    REQUIRE(ghash == 0x366218723a563d1cull);
-    std::printf("  [golden] rapid_mix64=0x%016llx, rapidhashNano64=0x%016llx, gxhash64=0x%016llx\n",
-                static_cast<unsigned long long>(rmix), static_cast<unsigned long long>(rhash),
-                static_cast<unsigned long long>(ghash));
-#else
-    std::printf("  [golden] rapid_mix64=0x%016llx, rapidhashNano64=0x%016llx (AES disabled)\n",
-                static_cast<unsigned long long>(rmix), static_cast<unsigned long long>(rhash));
+    if (immht::cpu_supports_aes()) {
+        const uint64_t ghash = immht::gxhash64_with_seed(sample.data(), sample.size(), 0);
+        REQUIRE(ghash == 0x366218723a563d1cull);
+        std::printf("  [golden] rapid_mix64=0x%016llx, rapidhashNano64=0x%016llx, gxhash64=0x%016llx\n",
+                    static_cast<unsigned long long>(rmix), static_cast<unsigned long long>(rhash),
+                    static_cast<unsigned long long>(ghash));
+    } else
 #endif
+    {
+        std::printf("  [golden] rapid_mix64=0x%016llx, rapidhashNano64=0x%016llx (AES disabled)\n",
+                    static_cast<unsigned long long>(rmix), static_cast<unsigned long long>(rhash));
+    }
 }
 
 template <EngineType Engine, LayoutMode Layout>
@@ -258,29 +265,10 @@ void test_projected_strings_and_mmap() {
     REQUIRE(mapped != MAP_FAILED);
 
     const std::string_view mmap_view(static_cast<const char*>(mapped), static_cast<size_t>(st.st_size));
-    auto view_res = ImmutableMapView<uint64_t, double, Engine, LayoutMode::kAuto, HashOpt>::Attach(mmap_view);
+    auto view_res = ImmutableMapView<uint64_t, double, Engine>::Attach(mmap_view);
     REQUIRE(view_res.ok());
     const auto& view = view_res.value();
     REQUIRE(view.hash_id() == HashOpt);
-
-    // Also confirm runtime kAuto view attaches cleanly to explicit HashId blobs.
-    auto auto_view_res = ImmutableMapView<uint64_t, double, Engine>::Attach(mmap_view);
-    REQUIRE(auto_view_res.ok() && auto_view_res.value().hash_id() == HashOpt);
-
-    // Verify compile-time HashId mismatch is rejected cleanly.
-    if constexpr (HashOpt == HashId::kRapidHash64) {
-#if IMMHT_HAS_GXHASH
-        auto bad_h =
-            ImmutableMapView<uint64_t, double, Engine, LayoutMode::kAuto, HashId::kGxHash64>::Attach(
-                mmap_view);
-        REQUIRE(!bad_h.ok() && bad_h.status().code == StatusCode::kMetadataMismatch);
-#endif
-    } else {
-        auto bad_h =
-            ImmutableMapView<uint64_t, double, Engine, LayoutMode::kAuto, HashId::kRapidHash64>::Attach(
-                mmap_view);
-        REQUIRE(!bad_h.ok() && bad_h.status().code == StatusCode::kMetadataMismatch);
-    }
 
     // Check zero-overhead lambda, std::function, custom ValueProjector, and find_batch
     std::vector<std::string_view> queries;
@@ -406,9 +394,8 @@ void test_corrupt_attach_and_duplicate_direct() {
     test_payload_verify(std::integral_constant<EngineType, EngineType::kPtrFph>{});
     test_payload_verify(std::integral_constant<EngineType, EngineType::kCuckooTag8>{});
 
-#if !IMMHT_HAS_GXHASH
-    // Verify kGxHash64 is rejected cleanly when built without AES support.
-    {
+    // Verify kGxHash64 is rejected cleanly when runtime/build AES support is unavailable.
+    if (!immht::cpu_supports_aes()) {
         std::vector<std::pair<uint64_t, double>> dummy{{immht::PackedStringRef::pack(0, 3), 1.0}};
         auto sproj = [](uint64_t) noexcept -> std::string_view { return "abc"; };
         BuildOptions opts;
@@ -418,7 +405,6 @@ void test_corrupt_attach_and_duplicate_direct() {
         mutate_signed_and_expect([](TableHeader* h) { h->hash_id = static_cast<uint8_t>(HashId::kGxHash64); },
                                  StatusCode::kMetadataMismatch);
     }
-#endif
 
     // Duplicate direct keys
     std::vector<std::pair<uint64_t, uint64_t>> dup{{1, 1}, {2, 2}, {1, 9}};
@@ -446,8 +432,10 @@ int main() {
     test_projected_strings_and_mmap<EngineType::kPtrFph, HashId::kRapidHash64>();
     test_projected_strings_and_mmap<EngineType::kCuckooTag8, HashId::kRapidHash64>();
 #if IMMHT_HAS_GXHASH
-    test_projected_strings_and_mmap<EngineType::kPtrFph, HashId::kGxHash64>();
-    test_projected_strings_and_mmap<EngineType::kCuckooTag8, HashId::kGxHash64>();
+    if (immht::cpu_supports_aes()) {
+        test_projected_strings_and_mmap<EngineType::kPtrFph, HashId::kGxHash64>();
+        test_projected_strings_and_mmap<EngineType::kCuckooTag8, HashId::kGxHash64>();
+    }
 #endif
 
     std::puts("[test_immht] 5. Corrupt Attach bounds checks & duplicate rejection...");

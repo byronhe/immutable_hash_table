@@ -17,127 +17,44 @@
 #define GXHASH_UNDER_ASAN 0
 #endif
 
-#if defined(__AES__)
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #elif defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__aarch64__)
 #include <arm_neon.h>
 #endif
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#define GXHASH_TARGET_AES __attribute__((target("aes")))
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__linux__) && defined(__aarch64__)
+#define GXHASH_TARGET_AES __attribute__((target("+crypto")))
+#else
+#define GXHASH_TARGET_AES
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
-#define GXHASH_INLINE inline __attribute__((always_inline))
+#define GXHASH_INLINE GXHASH_TARGET_AES inline __attribute__((always_inline))
 #else
 #define GXHASH_INLINE inline
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(__AES__) || defined(__ARM_FEATURE_CRYPTO))
+#define GXHASH_ENTRY_INLINE GXHASH_TARGET_AES inline __attribute__((always_inline))
+#else
+#define GXHASH_ENTRY_INLINE GXHASH_TARGET_AES inline
 #endif
 
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Warray-bounds"
 #pragma GCC diagnostic ignored "-Wstringop-overread"
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
 #endif
 
 namespace gxhash {
 namespace detail {
 
-#if defined(__AES__)
-
-#if defined(HAVE_AVX2) && defined(__VAES__)
-using state = __m256i;
-
-GXHASH_INLINE state create_empty() noexcept {
-    return _mm256_setzero_si256();
-}
-
-GXHASH_INLINE state load_unaligned(const state* p) noexcept {
-    return _mm256_loadu_si256(p);
-}
-
-GXHASH_INLINE bool check_same_page(const state* ptr) noexcept {
-    const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
-    const uintptr_t offset_within_page = address & 0xFFFu;
-    return offset_within_page <= (4096u - sizeof(state) - 1u);
-}
-
-GXHASH_INLINE state get_partial_safe(const uint8_t* data, size_t len) noexcept {
-    uint8_t buffer[sizeof(state)] = {0};
-    if (len > 0) {
-        std::memcpy(buffer, data, len);
-    }
-    return _mm256_loadu_si256(reinterpret_cast<const state*>(buffer));
-}
-
-GXHASH_INLINE state get_partial(const state* p, intptr_t len) noexcept {
-    state partial;
-#if !GXHASH_UNDER_ASAN
-    if (check_same_page(p)) {
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-        const state indices = _mm256_set_epi8(
-            31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16,
-            15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
-#else
-        const state indices = _mm256_set_epi8(
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-            16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31);
-#endif
-        const state mask = _mm256_cmpgt_epi8(_mm256_set1_epi8(static_cast<char>(len)), indices);
-        partial = _mm256_and_si256(_mm256_loadu_si256(p), mask);
-    } else
-#endif
-    {
-        partial = get_partial_safe(reinterpret_cast<const uint8_t*>(p), static_cast<size_t>(len));
-    }
-
-    // Prevents padded zeroes from introducing bias
-    return _mm256_add_epi32(partial, _mm256_set1_epi32(static_cast<int>(len)));
-}
-
-GXHASH_INLINE state compress(state a, state b) noexcept {
-    const state keys_1 = _mm256_set_epi32(
-        static_cast<int>(0xFC3BC28Eu), static_cast<int>(0x89C222E5u),
-        static_cast<int>(0xB09D3E21u), static_cast<int>(0xF2784542u),
-        static_cast<int>(0x4155EE07u), static_cast<int>(0xC897CCE2u),
-        static_cast<int>(0x780AF2C3u), static_cast<int>(0x8A72B781u));
-    const state keys_2 = _mm256_set_epi32(
-        static_cast<int>(0x03FCE279u), static_cast<int>(0xCB6B2E9Bu),
-        static_cast<int>(0xB361DC58u), static_cast<int>(0x39136BD9u),
-        static_cast<int>(0x7A83D76Bu), static_cast<int>(0xB1E8F9F0u),
-        static_cast<int>(0x028925A8u), static_cast<int>(0x3B9A4E71u));
-
-    b = _mm256_aesenc_epi128(b, keys_1);
-    b = _mm256_aesenc_epi128(b, keys_2);
-
-    return _mm256_aesenclast_epi128(a, b);
-}
-
-GXHASH_INLINE state compress_fast(state a, state b) noexcept {
-    return _mm256_aesenc_epi128(a, b);
-}
-
-GXHASH_INLINE state finalize(state hash, uint32_t seed) noexcept {
-    const state keys_1 = _mm256_set_epi32(
-        static_cast<int>(0x713B01D0u), static_cast<int>(0x8F2F35DBu),
-        static_cast<int>(0xAF163956u), static_cast<int>(0x85459F85u),
-        static_cast<int>(0xB49D3E21u), static_cast<int>(0xF2784542u),
-        static_cast<int>(0x2155EE07u), static_cast<int>(0xC197CCE2u));
-    const state keys_2 = _mm256_set_epi32(
-        static_cast<int>(0x1DE09647u), static_cast<int>(0x92CFA39Cu),
-        static_cast<int>(0x3DD99ACAu), static_cast<int>(0xB89C054Fu),
-        static_cast<int>(0xCB6B2E9Bu), static_cast<int>(0xC361DC58u),
-        static_cast<int>(0x39136BD9u), static_cast<int>(0x7A83D76Fu));
-    const state keys_3 = _mm256_set_epi32(
-        static_cast<int>(0xC78B122Bu), static_cast<int>(0x5544B1B7u),
-        static_cast<int>(0x689D2B7Du), static_cast<int>(0xD0012E32u),
-        static_cast<int>(0xE2784542u), static_cast<int>(0x4155EE07u),
-        static_cast<int>(0xC897CCE2u), static_cast<int>(0x780BF2C2u));
-
-    hash = _mm256_aesenc_epi128(hash, _mm256_set1_epi32(static_cast<int>(seed)));
-    hash = _mm256_aesenc_epi128(hash, keys_1);
-    hash = _mm256_aesenc_epi128(hash, keys_2);
-    hash = _mm256_aesenclast_epi128(hash, keys_3);
-
-    return hash;
-}
-
-#else  // 128-bit SSE + AES-NI
+#if defined(__x86_64__) || defined(_M_X64)
 using state = __m128i;
 
 GXHASH_INLINE state create_empty() noexcept {
@@ -156,8 +73,9 @@ GXHASH_INLINE bool check_same_page(const state* ptr) noexcept {
 
 GXHASH_INLINE state get_partial_safe(const uint8_t* data, size_t len) noexcept {
     uint8_t buffer[sizeof(state)] = {0};
-    if (len > 0) {
-        std::memcpy(buffer, data, len);
+    const size_t copy_len = (len < sizeof(state)) ? len : sizeof(state);
+    if (copy_len > 0) {
+        std::memcpy(buffer, data, copy_len);
     }
     return _mm_loadu_si128(reinterpret_cast<const state*>(buffer));
 }
@@ -241,7 +159,6 @@ GXHASH_INLINE state finalize(state hash, uint32_t seed) noexcept {
 
     return hash;
 }
-#endif  // HAVE_AVX2 && __VAES__
 
 #elif defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__aarch64__)
 using state = int8x16_t;
@@ -262,8 +179,9 @@ GXHASH_INLINE bool check_same_page(const state* ptr) noexcept {
 
 GXHASH_INLINE state get_partial_safe(const uint8_t* data, size_t len) noexcept {
     uint8_t buffer[sizeof(state)] = {0};
-    if (len > 0) {
-        std::memcpy(buffer, data, len);
+    const size_t copy_len = (len < sizeof(state)) ? len : sizeof(state);
+    if (copy_len > 0) {
+        std::memcpy(buffer, data, copy_len);
     }
     return vld1q_s8(reinterpret_cast<const int8_t*>(buffer));
 }
@@ -331,7 +249,8 @@ GXHASH_INLINE state finalize(state hash, uint32_t seed) noexcept {
 }
 #endif
 
-#if defined(__AES__) || defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__ARM_NEON) || defined(__ARM_NEON__) || \
+    defined(__aarch64__)
 GXHASH_INLINE state gxhash_impl(const uint8_t* input, int len, uint32_t seed) noexcept {
     constexpr int VECTOR_SIZE = static_cast<int>(sizeof(state));
     const state* p = reinterpret_cast<const state*>(input);
@@ -391,15 +310,18 @@ GXHASH_INLINE state gxhash_impl(const uint8_t* input, int len, uint32_t seed) no
 
 }  // namespace detail
 
-#if defined(__AES__) || defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__aarch64__)
-[[nodiscard]] GXHASH_INLINE uint32_t gxhash32(const uint8_t* input, int len, uint32_t seed) noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__ARM_NEON) || defined(__ARM_NEON__) || \
+    defined(__aarch64__)
+[[nodiscard]] GXHASH_ENTRY_INLINE uint32_t gxhash32(const uint8_t* input, int len,
+                                                    uint32_t seed) noexcept {
     const detail::state full_hash = detail::gxhash_impl(input, len, seed);
     uint32_t out = 0;
     std::memcpy(&out, &full_hash, sizeof(out));
     return out;
 }
 
-[[nodiscard]] GXHASH_INLINE uint64_t gxhash64(const uint8_t* input, int len, uint32_t seed) noexcept {
+[[nodiscard]] GXHASH_ENTRY_INLINE uint64_t gxhash64(const uint8_t* input, int len,
+                                                    uint32_t seed) noexcept {
     const detail::state full_hash = detail::gxhash_impl(input, len, seed);
     uint64_t out = 0;
     std::memcpy(&out, &full_hash, sizeof(out));
