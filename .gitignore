@@ -1,0 +1,6 @@
+build/
+.xmake/
+*.o
+*.bin
+*.tmp
+requirements_immutable_hash_table.md
