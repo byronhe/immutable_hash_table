@@ -133,13 +133,26 @@ bool load_hmm_emit4(const std::string& path, std::vector<std::pair<uint32_t, Emi
     return !out.empty();
 }
 
+std::string resolve_dict_dir(int argc, char** argv) {
+    if (argc > 1 && argv[1] && argv[1][0] != '\0') {
+        return argv[1];
+    }
+    if (const char* env = std::getenv("IMMHT_DICT_DIR")) {
+        return env;
+    }
+    return {};
+}
+
 }  // namespace
 
-int main() {
-    const std::string dict_dir = std::getenv("IMMHT_DICT_DIR") ? std::getenv("IMMHT_DICT_DIR") : "";
-    const bool has_real_dict = std::filesystem::exists(dict_dir + "/hmm_model.utf8");
+int main(int argc, char** argv) {
+    const std::string dict_dir = resolve_dict_dir(argc, argv);
+    const bool has_real_dict =
+        !dict_dir.empty() && std::filesystem::exists(dict_dir + "/hmm_model.utf8");
     std::cout << "=== immht cppjieba Example (source: "
-              << (has_real_dict ? dict_dir : "synthetic fallback") << ") ===\n\n";
+              << (has_real_dict ? dict_dir
+                                : "synthetic fallback; pass <dict_dir> or set IMMHT_DICT_DIR")
+              << ") ===\n\n";
 
     // 1. HMMModel: uint32_t Rune -> Emit4 { float p[4]; } (B, E, M, S) via PtrFph
     {
@@ -181,7 +194,7 @@ int main() {
         std::string arena;
         std::vector<std::pair<uint64_t, double>> items;
         std::vector<std::string> sample_words;
-        if (std::filesystem::exists(dict_dir + "/idf.utf8")) {
+        if (!dict_dir.empty() && std::filesystem::exists(dict_dir + "/idf.utf8")) {
             std::ifstream in(dict_dir + "/idf.utf8");
             std::unordered_set<std::string> seen;
             std::string w;
@@ -235,7 +248,7 @@ int main() {
         std::string arena;
         std::vector<uint64_t> keys;
         std::vector<std::string> words;
-        if (std::filesystem::exists(dict_dir + "/stop_words.utf8")) {
+        if (!dict_dir.empty() && std::filesystem::exists(dict_dir + "/stop_words.utf8")) {
             std::ifstream in(dict_dir + "/stop_words.utf8");
             std::unordered_set<std::string> seen;
             std::string line;
@@ -292,7 +305,7 @@ int main() {
             return it->second;
         };
 
-        if (std::filesystem::exists(dict_dir + "/jieba.dict.utf8")) {
+        if (!dict_dir.empty() && std::filesystem::exists(dict_dir + "/jieba.dict.utf8")) {
             std::ifstream in(dict_dir + "/jieba.dict.utf8");
             std::unordered_set<std::string> seen;
             std::string word, tag;

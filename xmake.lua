@@ -17,6 +17,12 @@ option("asan")
     set_description("Enable AddressSanitizer + UndefinedBehaviorSanitizer on immht tests and benchmarks")
 option_end()
 
+option("flatbuffers_inc")
+    set_default("")
+    set_showmenu(true)
+    set_description("Path to FlatBuffers include directory for test_fb64_integration (or set FLATBUFFERS_INCLUDE_DIR)")
+option_end()
+
 target("immht")
     set_kind("headeronly")
     add_includedirs("include", {public = true})
@@ -55,8 +61,11 @@ target("test_immht")
     add_files("tests/test_immht.cpp")
     configure_immht_flags()
 
-local fb_inc = os.getenv("FLATBUFFERS_INCLUDE_DIR") or ""
-if os.isdir(fb_inc) then
+local fb_inc = get_config("flatbuffers_inc") or ""
+if fb_inc == "" then
+    fb_inc = os.getenv("FLATBUFFERS_INCLUDE_DIR") or ""
+end
+if #fb_inc > 0 and os.isdir(fb_inc) then
     target("test_fb64_integration")
         set_kind("binary")
         add_deps("immht")

@@ -10,13 +10,13 @@
   - `std::unordered_map` / `std::unordered_set` 在插入前调用 `.reserve(N)` 消除扩容抖动, 通过 `malloc_trim(0)` 与 glibc `mallinfo2().uordblks + mallinfo2().hblkhd` 测量真实堆内存增量.
   - `immht` 统计精确的 `table.size()` (外部字符串表额外加上 `arena.size()`).
   - `AttMs` 测量 `ImmutableMapView::Attach()` / `ImmutableSetView::Attach()` 耗时, 含全表 64 位 `rapidhash` 校验和检查.
-- **复现命令**为 `xmake build -a && xmake run bench_suite` (基准源码见 [bench_suite.cpp](benchmarks/bench_suite.cpp))
+- **复现命令**为 `xmake build -a && IMMHT_DICT_DIR=<dict_dir> xmake run bench_suite` (基准源码见 [benchmarks/bench_suite.cpp](benchmarks/bench_suite.cpp))
 
 ---
 
 ## 2. `cppjieba` 真实词典工作负载
 
-词典文件来自 `cppjiebadat/dict/` (`hmm_model.utf8`, `idf.utf8`, `stop_words.utf8`, `jieba.dict.utf8`), 可运行示例见 [example_cppjieba.cpp](examples/example_cppjieba.cpp).
+词典文件来自 `cppjiebadat/dict/` (`hmm_model.utf8`, `idf.utf8`, `stop_words.utf8`, `jieba.dict.utf8`), 可运行示例见 [examples/example_cppjieba.cpp](examples/example_cppjieba.cpp).
 
 | 工作负载 | 实现方案 | Mem | B/key | 节省倍数 | LF | BuildMs | AttMs | Hit_ns | Miss_ns | Mix_ns | CPU_ns | Mops/s | BatchMix_ns |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -46,7 +46,7 @@
 
 ## 3. 整数到整数映射表 (`u32`, `u64`, `uint128_t`)
 
-可运行示例见 [example_int_maps.cpp](examples/example_int_maps.cpp).
+可运行示例见 [examples/example_int_maps.cpp](examples/example_int_maps.cpp).
 
 ### 3.1 L2/L3 缓存驻留规模 (`N = 100,000`, `Q = 200,000`)
 
@@ -98,7 +98,7 @@
 
 ## 4. 整数到 `void` 集合 (`Set<u32>`, `Set<u64>`, `Set<u128>`)
 
-可运行示例见 [example_int_sets.cpp](examples/example_int_sets.cpp).
+可运行示例见 [examples/example_int_sets.cpp](examples/example_int_sets.cpp).
 
 ### 4.1 L2/L3 缓存驻留规模 (`N = 100,000`, `Q = 200,000`)
 

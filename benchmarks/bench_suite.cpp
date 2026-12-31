@@ -211,6 +211,10 @@ void run_7x(size_t n_h, size_t n_m, size_t n_x, size_t reps_h, size_t reps_m, si
 // Part A: Real cppjieba benchmarks (HMMModel, IDF, StopWords, Main JiebaDict)
 // ============================================================================
 void bench_cppjieba(const std::string& dict_dir, uint64_t& sink) {
+    if (dict_dir.empty() || !std::filesystem::exists(dict_dir)) {
+        std::cout << "# skipping cppjieba dictionary benchmarks (pass <dict_dir> or set IMMHT_DICT_DIR)\n";
+        return;
+    }
     // J1: HMMModel
     if (std::filesystem::exists(dict_dir + "/hmm_model.utf8")) {
         std::ifstream in(dict_dir + "/hmm_model.utf8");
@@ -933,11 +937,21 @@ void bench_int_set(const char* label, size_t n, size_t qn, size_t reps, uint64_t
     run_imm.template operator()<immht::TableKind::kCuckoo>("ImmSet<Cuckoo> [SoA]");
 }
 
+std::string resolve_dict_dir(int argc, char** argv) {
+    if (argc > 1 && argv[1] && argv[1][0] != '\0') {
+        return argv[1];
+    }
+    if (const char* env = std::getenv("IMMHT_DICT_DIR")) {
+        return env;
+    }
+    return {};
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     uint64_t sink = 0;
-    const std::string dict_dir = std::getenv("IMMHT_DICT_DIR") ? std::getenv("IMMHT_DICT_DIR") : "";
+    const std::string dict_dir = resolve_dict_dir(argc, argv);
 
     std::cout << "# immht Full CPU & Memory Benchmark Suite\n";
     std::cout << "# hardware_aes=" << (immht::cpu_supports_aes() ? "yes" : "no")

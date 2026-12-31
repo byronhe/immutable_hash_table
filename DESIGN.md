@@ -79,7 +79,7 @@
 
 ### 1.2 典型目标负载画像 (`cppjiebadat`)
 
-基于 `cppjiebadat` 词典目录 (`hmm_model.utf8`, `idf.utf8`, `stop_words.utf8`) 与源码结构 实测统计, 目标数据规模覆盖 L1/L2 驻留到 L3 驻留三级工作集:
+基于 `cppjiebadat` 词典目录 (`hmm_model.utf8`, `idf.utf8`, `stop_words.utf8`) 与源码结构实测统计, 目标数据规模覆盖 L1/L2 驻留到 L3 驻留三级工作集:
 
 | 组件 | 原数据结构与源文件 | 词典文件与规模 | 重设计后键值形态 | 查询特征 |
 | --- | --- | --- | --- | --- |
@@ -97,9 +97,9 @@
 - **renzibei (`hashtable-bench`)**. 对比读多写少场景与混合负载: `fph::MetaFphMap` 通过离线构建无冲突完美哈希加 1 字节指纹元数据, 在纯查找与未命中快速拒绝上具有明显优势, 代价是建表耗时比传统扁平表高一个数量级.
 - **PTHash 与 PtrHash (静态 MPHF SOTA)**. PTHash 与其继任者 PtrHash 专为静态不可变集合设计: PtrHash 将可变长编码替换为固定 `uint8_t` 8 位 pilot 配列, 利用桶大小倾斜与 Cuckoo 式驱逐把额外索引元数据压缩到约 2.4–3.0 bits/key, 并通过批处理预取 (`index_stream`) 将 DRAM 受限的大表查询吞吐推近单次随机内存读取硬件极限.
 
-### 2.2 八个本地参考库源码调研对比
+### 2.2 八个参考库源码调研对比
 
-| 库与本地路径 | 探测与布局机制 | 元数据开销 | SIMD / 位数 | 最大装载因子 | 能否直接 `mmap` | 对本设计的启发 |
+| 参考库与工程模块 | 探测与布局机制 | 元数据开销 | SIMD / 位数 | 最大装载因子 | 能否直接 `mmap` | 对本设计的启发 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `fph::MetaFphMap` / `DynamicFphMap` (`fph-table`) | 两级分段桶 + 试探种子参数 (`bucket_p_array_`) 消除主槽碰撞, `MetaFphMap` 增设 1B `meta_data_` | ~1.5–2B/slot (参数 + 1B meta) | 标量单槽直达 (`GetSlotPosBySeed0And1Hash`) | 构建上限 `0.98`, 动态默认 `0.60` | 否 (多段堆分配与指针成员) | 单次直接定位主槽, 无探测循环; `Meta` 过滤可让未命中零主槽访问 |
 | `ska::flat_hash_map` / `bytell_hash_map` (`flat_hash_map`) | `bytell`: 1B `metadata` (低 7 位编码 126 级固定跳跃表 `jump_distances` + 直接命中位) | 1B/slot | 标量字节判断 | `0.9375` | 否 (标准容器堆分配) | 跳跃表消除长探测链, 但静态场景下仍保留探测链不如完美哈希或双选 Cuckoo |
@@ -554,7 +554,7 @@ auto res = table.find(std::string_view("分词"), fn_key_of);
 
 ### 7.1 `test_fb64` 实测验证结论 (`FlatBuffers` v25.9.23)
 
-在 `scratch/bench_proto/src/test_fb64.cpp` 实测 `FlatBufferBuilder64` 后确认以下四项工程事实:
+在原型测试 `test_fb64.cpp` 中实测 `FlatBufferBuilder64` 后确认以下四项工程事实:
 1. **相对缓冲区 64B 对齐成立**. 调用 `fbb.ForceVectorAlignment64(len, sizeof(uint8_t), 64)` 后接 `fbb.CreateVector64(...)`, 生成总长 `12544` (`mod 64 == 0`), 两个 `Vector64<uint8_t>` 数据首址相对 `fbb.GetBufferPointer()` 偏移分别为 `128` 与 `4288` (`mod 64 == 0`).
 2. **内存分配基址与 `mmap` 差异**. 构造期 `fbb.GetBufferPointer()` 堆内存地址 `buf_addr % 64 == 40`, 不保证 64B 对齐; 将 `fbb.GetBufferSpan()` 写入文件从 0 偏移 `mmap` 时, 页对齐地址 (4096B / 16384B) 自动使相对偏移对齐变成绝对 64B 物理对齐.
 3. **验证器需显式开启 64 位上限**. `Verifier::Options` 默认 `max_size = FLATBUFFERS_MAX_BUFFER_SIZE` (2GB), 必须设置为 `FLATBUFFERS_MAX_64_BUFFER_SIZE` 才能通过 64 位缓冲区校验 (`verifier=PASS`).
@@ -655,4 +655,4 @@ immutable_hash_table/
 
 ## 附录: 验证产物索引
 
-- 抛弃式原型与基准代码路径: `bench_proto/` (`xmake.lua`, `src/bench_hash.cpp`, `src/bench_table.cpp`, `src/bench_table_aes.cpp`, `src/bench_f14.cpp`, `src/test_fb64.cpp`). 该目录仅用于验证设计与测量数据, 不作为正式交付代码.
+- 抛弃式原型与基准程序: `bench_proto` (`bench_hash.cpp`, `bench_table.cpp`, `bench_table_aes.cpp`, `bench_f14.cpp`, `test_fb64.cpp`), 仅用于前期调研与对比测量, 不作为正式交付代码.

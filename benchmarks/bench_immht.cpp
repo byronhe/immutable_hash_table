@@ -224,11 +224,21 @@ void bench_w4_4m(uint64_t& sink) {
               hv, mv, xv, bv[3]);
 }
 
+std::string resolve_dict_dir(int argc, char** argv) {
+    if (argc > 1 && argv[1] && argv[1][0] != '\0') {
+        return argv[1];
+    }
+    if (const char* env = std::getenv("IMMHT_DICT_DIR")) {
+        return env;
+    }
+    return {};
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     uint64_t sink = 0;
-    const std::string dict_dir = std::getenv("IMMHT_DICT_DIR") ? std::getenv("IMMHT_DICT_DIR") : "";
+    const std::string dict_dir = resolve_dict_dir(argc, argv);
 
     std::cout << std::left << std::setw(24) << "Table" << std::setw(8) << "B/key" << std::setw(7)
               << "LF" << std::setw(9) << "BuildMs" << std::setw(22) << "Hit_ns" << std::setw(22)
@@ -236,7 +246,7 @@ int main() {
 
     // W1: HMMModel (u32 -> Emit4 16B SoA)
     if (std::vector<std::pair<uint32_t, Emit4>> hmm;
-        load_hmm_emit4(dict_dir + "/hmm_model.utf8", hmm)) {
+        !dict_dir.empty() && load_hmm_emit4(dict_dir + "/hmm_model.utf8", hmm)) {
         std::mt19937 rng(11);
         std::vector<uint32_t> hits(100000), misses(100000), mix(100000);
         for (size_t i = 0; i < 100000; ++i) {
@@ -278,7 +288,7 @@ int main() {
     }
 
     // W2: idf.utf8 (PackedStringRef -> double, L3)
-    if (std::string arena; std::filesystem::exists(dict_dir + "/idf.utf8")) {
+    if (std::string arena; !dict_dir.empty() && std::filesystem::exists(dict_dir + "/idf.utf8")) {
         std::vector<std::pair<uint64_t, double>> items;
         std::vector<std::string> words;
         load_idf(dict_dir + "/idf.utf8", arena, items, words);
@@ -354,7 +364,8 @@ int main() {
     }
 
     // W3: stop_words.utf8 (Set view, SoA, void value, 10% Hit / 90% Miss)
-    if (std::string arena; std::filesystem::exists(dict_dir + "/stop_words.utf8")) {
+    if (std::string arena;
+        !dict_dir.empty() && std::filesystem::exists(dict_dir + "/stop_words.utf8")) {
         std::vector<uint64_t> keys;
         std::vector<std::string> words;
         load_stopwords(dict_dir + "/stop_words.utf8", arena, keys, words);
