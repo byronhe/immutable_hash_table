@@ -19,135 +19,111 @@
 
 namespace immht {
 
-/// Packed 64-bit KeyHandle encoding a 48-bit Arena offset and 16-bit byte length.
+/// Packed 64-bit SlotKey encoding a 48-bit Arena offset and 16-bit byte length.
 struct PackedStringRef {
     static constexpr uint64_t pack(uint64_t offset, uint16_t len) noexcept {
         return (offset << 16) | static_cast<uint64_t>(len);
     }
-    static constexpr uint64_t offset(uint64_t handle) noexcept { return handle >> 16; }
-    static constexpr uint16_t length(uint64_t handle) noexcept {
-        return static_cast<uint16_t>(handle & 0xFFFFu);
+    static constexpr uint64_t offset(uint64_t slot_key) noexcept { return slot_key >> 16; }
+    static constexpr uint16_t length(uint64_t slot_key) noexcept {
+        return static_cast<uint16_t>(slot_key & 0xFFFFu);
     }
 };
 
-/// Constraint for key projectors (lambdas or std::function) mapping SlotKey -> QueryKey.
+/// Callable mapping a SlotKey to its logical Key (std::identity for direct integer keys).
 template <class Fn, class SlotKey>
-concept KeyProjector = requires(const Fn& fn, SlotKey handle) {
-    { fn(handle) };
+concept KeyOf = requires(const Fn& fn, SlotKey slot_key) {
+    { fn(slot_key) };
 };
 
-/// Constraint for optional value projectors mapping const SlotVal& -> UserVal.
-template <class Fn, class SlotVal>
-concept ValueProjector =
-    (!std::is_void_v<SlotVal>) && requires(const Fn& fn, const SlotVal& v) {
-        { fn(v) };
-    };
-
-/// Optional builder configuration; target_load_factor == 0 uses each engine's default (0.96 / 0.95).
+/// Optional builder configuration; target_load_factor == 0 uses each TableKind default (0.96 / 0.95).
 struct BuildOptions {
     double target_load_factor = 0.0;
     double ptr_fph_lambda = 2.6;
     uint64_t seed_base = 0;
-    HashId hash_id = HashId::kAuto;
+    std::optional<HashFunc> hash_func = std::nullopt;
 };
 
 namespace detail {
 
-template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
-struct EngineTraits;
+template <SlotKeyType SlotKey, SlotValueType Value, TableKind Kind, bool UseSoA>
+struct TableTraits;
 
-template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA>
-struct EngineTraits<SlotKey, SlotVal, EngineType::kPtrFph, UseSoA> {
-    using View = PtrFphView<SlotKey, SlotVal, UseSoA>;
-    using Builder = PtrFphBuilder<SlotKey, SlotVal, UseSoA>;
+template <SlotKeyType SlotKey, SlotValueType Value, bool UseSoA>
+struct TableTraits<SlotKey, Value, TableKind::kPtrFph, UseSoA> {
+    using View = PtrFphView<SlotKey, Value, UseSoA>;
+    using Builder = PtrFphBuilder<SlotKey, Value, UseSoA>;
 };
 
-template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA>
-struct EngineTraits<SlotKey, SlotVal, EngineType::kCuckooTag8, UseSoA> {
-    using View = CuckooTag8View<SlotKey, SlotVal, UseSoA>;
-    using Builder = CuckooTag8Builder<SlotKey, SlotVal, UseSoA>;
+template <SlotKeyType SlotKey, SlotValueType Value, bool UseSoA>
+struct TableTraits<SlotKey, Value, TableKind::kCuckoo, UseSoA> {
+    using View = CuckooView<SlotKey, Value, UseSoA>;
+    using Builder = CuckooBuilder<SlotKey, Value, UseSoA>;
 };
 
-template <class ProjectedT>
-[[nodiscard]] inline StatusOr<HashId> resolve_build_hash_id(HashId requested) noexcept {
-    if constexpr (ByteSliceKey<ProjectedT>) {
-        if (requested == HashId::kAuto) {
-            return default_string_hash_id();
+template <class KeyT>
+[[nodiscard]] inline StatusOr<HashFunc> resolve_build_hash_func(
+    std::optional<HashFunc> requested) noexcept {
+    if constexpr (ByteSlice<KeyT>) {
+        if (!requested.has_value()) {
+            return default_string_hash_func();
         }
-        if (requested == HashId::kRapidMix64 || !hash_id_supported_on_platform(requested)) {
+        const HashFunc func = *requested;
+        if (func == HashFunc::kRapidMix64 || !is_supported(func)) {
             return Status::Error(StatusCode::kInvalidArgument,
-                                 "requested HashId not valid for byte-slice keys on this platform");
+                                 "requested HashFunc not valid for byte-slice keys on this platform");
         }
-        return requested;
+        return func;
     } else {
-        if (requested == HashId::kAuto || requested == HashId::kRapidMix64) {
-            return HashId::kRapidMix64;
+        if (!requested.has_value() || *requested == HashFunc::kRapidMix64) {
+            return HashFunc::kRapidMix64;
         }
         return Status::Error(StatusCode::kInvalidArgument,
-                             "integer SlotKey requires HashId::kAuto or HashId::kRapidMix64");
+                             "integer SlotKey requires std::nullopt or HashFunc::kRapidMix64");
     }
 }
 
 }  // namespace detail
 
-/// Zero-copy read-only view over an attached static hash table blob.
-template <SlotInt SlotKey, ValidSlotVal SlotVal = void, EngineType Engine = EngineType::kPtrFph,
-          LayoutMode Layout = LayoutMode::kAuto>
+/// Zero-copy read-only view over an attached static Table.
+template <SlotKeyType SlotKey, SlotValueType Value = void, TableKind Kind = TableKind::kPtrFph,
+          Layout TableLayout = Layout::kAuto>
 class ImmutableMapView {
 public:
-    static constexpr bool kUseSoA = resolve_use_soa<SlotKey, SlotVal, Layout>();
-    using ImplView =
-        typename detail::EngineTraits<SlotKey, SlotVal, Engine, kUseSoA>::View;
+    static constexpr bool kUseSoA = detail::resolve_use_soa<SlotKey, Value, TableLayout>();
+    using ImplView = typename detail::TableTraits<SlotKey, Value, Kind, kUseSoA>::View;
 
-    /// Validates headers/alignment/bounds and full-table checksum, attaching zero-copy to user bytes.
-    [[nodiscard]] static StatusOr<ImmutableMapView> Attach(
-        std::string_view table_bytes) noexcept {
-        auto res = ImplView::Attach(table_bytes);
+    /// Validates headers, alignment, bounds, and full-table checksum, attaching zero-copy to table bytes.
+    [[nodiscard]] static StatusOr<ImmutableMapView> Attach(std::string_view table) noexcept {
+        auto res = ImplView::Attach(table);
         if (!res) {
             return res.status();
         }
         return ImmutableMapView(res.value());
     }
 
-    /// Direct integer key lookup: returns const SlotVal* (or bool when SlotVal is void).
+    /// Direct integer SlotKey lookup (Key == SlotKey).
     [[nodiscard]] inline auto find(SlotKey key) const noexcept {
-        return impl_.find_direct(key);
+        return impl_.find(key);
     }
 
-    /// Projected QueryKey lookup using lambda/std::function key projector and optional value projector.
-    template <class QueryKey, KeyProjector<SlotKey> KProj, class ValProj = std::identity>
-    [[nodiscard]] inline auto find(const QueryKey& query, const KProj& kproj,
-                                   const ValProj& vproj = {}) const noexcept {
-        if constexpr (std::is_void_v<SlotVal>) {
-            static_assert(std::same_as<std::remove_cvref_t<ValProj>, std::identity>,
-                          "Set view (SlotVal = void) does not support a ValueProjector");
-            return impl_.find_projected(query, kproj);
-        } else if constexpr (std::same_as<std::remove_cvref_t<ValProj>, std::identity>) {
-            return impl_.find_projected(query, kproj);
-        } else {
-            static_assert(ValueProjector<ValProj, SlotVal>,
-                          "ValProj must accept const SlotVal&");
-            using ResultT = std::invoke_result_t<const ValProj&, const SlotVal&>;
-            const SlotVal* ptr = impl_.find_projected(query, kproj);
-            if (!ptr) {
-                return std::optional<ResultT>(std::nullopt);
-            }
-            return std::optional<ResultT>(std::invoke(vproj, *ptr));
-        }
+    /// External Key lookup using KeyOf callable (SlotKey -> Key).
+    template <class Key, KeyOf<SlotKey> KeyOfFn>
+    [[nodiscard]] inline auto find(const Key& key, const KeyOfFn& key_of) const noexcept {
+        return impl_.find(key, key_of);
     }
 
-    /// Software-pipelined batch lookup for projected QueryKeys.
-    template <size_t Lookahead = 16, class QueryKey, KeyProjector<SlotKey> KProj, class Callback>
-    inline void find_batch(std::span<const QueryKey> queries, const KProj& kproj,
+    /// Software-pipelined batch lookup for external Keys via KeyOf.
+    template <size_t Lookahead = 16, class Key, KeyOf<SlotKey> KeyOfFn, class Callback>
+    inline void find_batch(std::span<const Key> keys, const KeyOfFn& key_of,
                            Callback&& cb) const noexcept {
-        impl_.template find_batch_clean<Lookahead>(queries, kproj, std::forward<Callback>(cb));
+        impl_.template find_batch<Lookahead>(keys, key_of, std::forward<Callback>(cb));
     }
 
     /// Software-pipelined batch lookup for direct integer SlotKeys.
     template <size_t Lookahead = 16, class Callback>
     inline void find_batch(std::span<const SlotKey> keys, Callback&& cb) const noexcept {
-        impl_.template find_batch_clean<Lookahead>(keys, std::identity{},
-                                                   std::forward<Callback>(cb));
+        impl_.template find_batch<Lookahead>(keys, std::identity{}, std::forward<Callback>(cb));
     }
 
     [[nodiscard]] uint64_t size() const noexcept { return impl_.size(); }
@@ -155,10 +131,10 @@ public:
     [[nodiscard]] uint64_t bucket_count() const noexcept { return impl_.bucket_count(); }
     [[nodiscard]] double load_factor() const noexcept { return impl_.load_factor(); }
     [[nodiscard]] uint64_t seed() const noexcept { return impl_.seed(); }
-    [[nodiscard]] HashId hash_id() const noexcept { return impl_.hash_id(); }
+    [[nodiscard]] HashFunc hash_func() const noexcept { return impl_.hash_func(); }
     [[nodiscard]] uint64_t total_bytes() const noexcept { return impl_.total_bytes(); }
     [[nodiscard]] uint64_t checksum() const noexcept { return impl_.checksum(); }
-    [[nodiscard]] constexpr EngineType engine_type() const noexcept { return Engine; }
+    [[nodiscard]] constexpr TableKind table_kind() const noexcept { return Kind; }
     [[nodiscard]] constexpr bool is_soa() const noexcept { return kUseSoA; }
 
 private:
@@ -166,78 +142,79 @@ private:
     ImplView impl_;
 };
 
-/// Read-only Set view alias (SlotVal = void, SoA layout).
-template <SlotInt SlotKey, EngineType Engine = EngineType::kPtrFph>
-using ImmutableSetView = ImmutableMapView<SlotKey, void, Engine, LayoutMode::kSoA>;
+/// Read-only Set view alias (Value = void, SoA layout).
+template <SlotKeyType SlotKey, TableKind Kind = TableKind::kPtrFph>
+using ImmutableSetView = ImmutableMapView<SlotKey, void, Kind, Layout::kSoA>;
 
-/// Offline builder producing serialized std::string blobs for ImmutableMapView / ImmutableSetView.
-template <SlotInt SlotKey, ValidSlotVal SlotVal = void, EngineType Engine = EngineType::kPtrFph,
-          LayoutMode Layout = LayoutMode::kAuto>
+/// Offline builder producing serialized std::string Tables for ImmutableMapView / ImmutableSetView.
+template <SlotKeyType SlotKey, SlotValueType Value = void, TableKind Kind = TableKind::kPtrFph,
+          Layout TableLayout = Layout::kAuto>
 class ImmutableMapBuilder {
 public:
-    static constexpr bool kUseSoA = resolve_use_soa<SlotKey, SlotVal, Layout>();
-    using ImplBuilder = typename detail::EngineTraits<SlotKey, SlotVal, Engine, kUseSoA>::Builder;
+    static constexpr bool kUseSoA = detail::resolve_use_soa<SlotKey, Value, TableLayout>();
+    using ImplBuilder = typename detail::TableTraits<SlotKey, Value, Kind, kUseSoA>::Builder;
 
-    /// Builds a direct integer Map blob.
+    /// Builds a direct integer Map Table.
     [[nodiscard]] static StatusOr<std::string> Build(
-        std::span<const std::pair<SlotKey, SlotVal>> items, BuildOptions opts = {})
-        requires(!std::is_void_v<SlotVal>) {
+        std::span<const std::pair<SlotKey, Value>> items, const BuildOptions& opts = {})
+        requires(!std::is_void_v<Value>) {
         return Build(items, std::identity{}, opts);
     }
 
-    /// Builds a projected Map blob (for external string/struct Arena keys).
-    template <KeyProjector<SlotKey> KProj>
+    /// Builds an Arena-backed Map Table using KeyOf (SlotKey -> Key).
+    template <KeyOf<SlotKey> KeyOfFn>
     [[nodiscard]] static StatusOr<std::string> Build(
-        std::span<const std::pair<SlotKey, SlotVal>> items, const KProj& kproj,
-        BuildOptions opts = {})
-        requires(!std::is_void_v<SlotVal>) {
-        using ProjectedT = std::invoke_result_t<const KProj&, SlotKey>;
-        auto hid = detail::resolve_build_hash_id<ProjectedT>(opts.hash_id);
-        if (!hid) {
-            return hid.status();
+        std::span<const std::pair<SlotKey, Value>> items, const KeyOfFn& key_of,
+        const BuildOptions& opts = {})
+        requires(!std::is_void_v<Value>) {
+        using KeyT = std::invoke_result_t<const KeyOfFn&, SlotKey>;
+        auto hf = detail::resolve_build_hash_func<KeyT>(opts.hash_func);
+        if (!hf) {
+            return hf.status();
         }
-        return build_impl(items, kproj, opts, hid.value());
+        return build_impl(items, key_of, opts, hf.value());
     }
 
-    /// Builds a direct integer Set blob (SlotVal = void).
+    /// Builds a direct integer Set Table (Value = void).
     [[nodiscard]] static StatusOr<std::string> Build(std::span<const SlotKey> keys,
-                                                     BuildOptions opts = {})
-        requires(std::is_void_v<SlotVal>) {
+                                                     const BuildOptions& opts = {})
+        requires(std::is_void_v<Value>) {
         return Build(keys, std::identity{}, opts);
     }
 
-    /// Builds a projected Set blob (SlotVal = void, external string/struct Arena keys).
-    template <KeyProjector<SlotKey> KProj>
+    /// Builds an Arena-backed Set Table (Value = void) using KeyOf (SlotKey -> Key).
+    template <KeyOf<SlotKey> KeyOfFn>
     [[nodiscard]] static StatusOr<std::string> Build(std::span<const SlotKey> keys,
-                                                     const KProj& kproj, BuildOptions opts = {})
-        requires(std::is_void_v<SlotVal>) {
-        using ProjectedT = std::invoke_result_t<const KProj&, SlotKey>;
-        auto hid = detail::resolve_build_hash_id<ProjectedT>(opts.hash_id);
-        if (!hid) {
-            return hid.status();
+                                                     const KeyOfFn& key_of,
+                                                     const BuildOptions& opts = {})
+        requires(std::is_void_v<Value>) {
+        using KeyT = std::invoke_result_t<const KeyOfFn&, SlotKey>;
+        auto hf = detail::resolve_build_hash_func<KeyT>(opts.hash_func);
+        if (!hf) {
+            return hf.status();
         }
-        return build_impl(keys, kproj, opts, hid.value());
+        return build_impl(keys, key_of, opts, hf.value());
     }
 
 private:
-    template <class ItemRange, class KProj>
-    static StatusOr<std::string> build_impl(const ItemRange& items, const KProj& kproj,
-                                          BuildOptions opts, HashId hash_id) {
-        if constexpr (Engine == EngineType::kPtrFph) {
+    template <class ItemRange, class KeyOfFn>
+    static StatusOr<std::string> build_impl(const ItemRange& items, const KeyOfFn& key_of,
+                                            const BuildOptions& opts, HashFunc hash_func) {
+        if constexpr (Kind == TableKind::kPtrFph) {
             const double lf =
                 (opts.target_load_factor > 0.0) ? opts.target_load_factor : 0.96;
-            return ImplBuilder::Build(items, kproj, lf, opts.ptr_fph_lambda, opts.seed_base,
-                                      hash_id);
+            return ImplBuilder::Build(items, key_of, lf, opts.ptr_fph_lambda, opts.seed_base,
+                                      hash_func);
         } else {
             const double lf =
                 (opts.target_load_factor > 0.0) ? opts.target_load_factor : 0.95;
-            return ImplBuilder::Build(items, kproj, lf, opts.seed_base, hash_id);
+            return ImplBuilder::Build(items, key_of, lf, opts.seed_base, hash_func);
         }
     }
 };
 
-/// Offline Set builder alias (SlotVal = void, SoA layout).
-template <SlotInt SlotKey, EngineType Engine = EngineType::kPtrFph>
-using ImmutableSetBuilder = ImmutableMapBuilder<SlotKey, void, Engine, LayoutMode::kSoA>;
+/// Offline Set builder alias (Value = void, SoA layout).
+template <SlotKeyType SlotKey, TableKind Kind = TableKind::kPtrFph>
+using ImmutableSetBuilder = ImmutableMapBuilder<SlotKey, void, Kind, Layout::kSoA>;
 
 }  // namespace immht

@@ -51,15 +51,15 @@ inline constexpr std::array<uint64_t, 256> kPilotHash = make_pilot_table();
     return static_cast<size_t>(base + fastrange64(r, span));
 }
 
-/// Zero-copy read-only view for EngineType::kPtrFph (unified Meta8, zero Sentinel).
-template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA>
+/// Zero-copy read-only view for TableKind::kPtrFph (unified Meta8, zero Sentinel).
+template <SlotKeyType SlotKey, SlotValueType Value, bool UseSoA>
 class PtrFphView {
 public:
-    using Accessor = ConstSlotAccessor<SlotKey, SlotVal, UseSoA>;
+    using Accessor = ConstSlotAccessor<SlotKey, Value, UseSoA>;
 
-    static StatusOr<PtrFphView> Attach(std::string_view bytes) noexcept {
+    static StatusOr<PtrFphView> Attach(std::string_view table) noexcept {
         auto validated_res =
-            validate_blob<SlotKey, SlotVal, EngineType::kPtrFph, UseSoA>(bytes);
+            validate_table<SlotKey, Value, TableKind::kPtrFph, UseSoA>(table);
         if (!validated_res) {
             return validated_res.status();
         }
@@ -74,60 +74,42 @@ public:
         view.seed_ = hdr.seed;
         view.total_bytes_ = hdr.total_bytes;
         view.checksum_ = hdr.checksum;
-        view.hash_id_ = static_cast<HashId>(hdr.hash_id);
+        view.hash_func_ = static_cast<HashFunc>(hdr.hash_func);
 
-        const char* base = bytes.data();
+        const char* base = table.data();
         view.pilots_ = reinterpret_cast<const uint8_t*>(base + off.meta_or_tags_off);
         view.meta_ = reinterpret_cast<const uint8_t*>(base + off.second_meta_off);
         view.slots_.primary = base + off.primary_slots_off;
-        if constexpr (UseSoA && !std::is_void_v<SlotVal>) {
+        if constexpr (UseSoA && !std::is_void_v<Value>) {
             view.slots_.secondary = base + off.secondary_vals_off;
         }
         return view;
     }
 
-    [[nodiscard]] inline auto find_direct(SlotKey key) const noexcept {
-        const uint64_t h = rapid_mix64(static_cast<uint64_t>(key), seed_);
+    template <class Key, class KeyOfFn = std::identity>
+    [[nodiscard]] inline auto find(const Key& key, const KeyOfFn& key_of = {}) const noexcept {
+        const uint64_t h = hash_key(key, seed_, hash_func_);
         const size_t b = ptr_fph_bucket_of(h, num_buckets_p1_, num_buckets_p2_);
         const size_t s = static_cast<size_t>(fastrange64(h ^ kPilotHash[pilots_[b]], num_slots_));
-        if constexpr (std::is_void_v<SlotVal>) {
+        if constexpr (std::is_void_v<Value>) {
             if (meta_[s] != tag8(h)) {
                 return false;
             }
-            return slots_.key_at(s) == key;
+            return key_of(slots_.key_at(s)) == key;
         } else {
             if (meta_[s] != tag8(h)) {
-                return static_cast<const SlotVal*>(nullptr);
+                return static_cast<const Value*>(nullptr);
             }
-            return (slots_.key_at(s) == key) ? slots_.val_ptr_at(s) : nullptr;
-        }
-    }
-
-    template <class QueryKey, class KProj>
-    [[nodiscard]] inline auto find_projected(const QueryKey& query,
-                                             const KProj& kproj) const noexcept {
-        const uint64_t h = hash_query_key_with_id(query, seed_, hash_id_);
-        const size_t b = ptr_fph_bucket_of(h, num_buckets_p1_, num_buckets_p2_);
-        const size_t s = static_cast<size_t>(fastrange64(h ^ kPilotHash[pilots_[b]], num_slots_));
-        if constexpr (std::is_void_v<SlotVal>) {
-            if (meta_[s] != tag8(h)) {
-                return false;
-            }
-            return kproj(slots_.key_at(s)) == query;
-        } else {
-            if (meta_[s] != tag8(h)) {
-                return static_cast<const SlotVal*>(nullptr);
-            }
-            return (kproj(slots_.key_at(s)) == query) ? slots_.val_ptr_at(s) : nullptr;
+            return (key_of(slots_.key_at(s)) == key) ? slots_.val_ptr_at(s) : nullptr;
         }
     }
 
     // Unified 3-stage software-pipelined batch lookup (Prefetch pilots -> Prefetch meta+slot -> Verify).
-    template <size_t Lookahead = 16, class QueryKey, class KProj, class Callback>
-    inline void find_batch_clean(std::span<const QueryKey> queries, const KProj& kproj,
-                                 Callback&& cb) const noexcept {
+    template <size_t Lookahead = 16, class Key, class KeyOfFn, class Callback>
+    inline void find_batch(std::span<const Key> keys, const KeyOfFn& key_of,
+                           Callback&& cb) const noexcept {
         static_assert(Lookahead >= 4 && Lookahead <= 64, "Lookahead must be in [4, 64]");
-        const size_t n = queries.size();
+        const size_t n = keys.size();
         if (n == 0) {
             return;
         }
@@ -143,13 +125,13 @@ public:
             if (step >= Lookahead) {
                 const size_t idx3 = step - Lookahead;
                 const auto& p = ring[idx3 % Lookahead];
-                if constexpr (std::is_void_v<SlotVal>) {
+                if constexpr (std::is_void_v<Value>) {
                     const bool found =
-                        (meta_[p.s] == tag8(p.h)) && (kproj(slots_.key_at(p.s)) == queries[idx3]);
+                        (meta_[p.s] == tag8(p.h)) && (key_of(slots_.key_at(p.s)) == keys[idx3]);
                     cb(idx3, found);
                 } else {
-                    const SlotVal* res = nullptr;
-                    if (meta_[p.s] == tag8(p.h) && kproj(slots_.key_at(p.s)) == queries[idx3]) {
+                    const Value* res = nullptr;
+                    if (meta_[p.s] == tag8(p.h) && key_of(slots_.key_at(p.s)) == keys[idx3]) {
                         res = slots_.val_ptr_at(p.s);
                     }
                     cb(idx3, res);
@@ -163,12 +145,12 @@ public:
                 p.s = s;
                 __builtin_prefetch(&meta_[s], 0, 1);
                 if constexpr (UseSoA) {
-                    const auto* keys = static_cast<const SlotKey*>(slots_.primary);
-                    __builtin_prefetch(&keys[s], 0, 1);
-                    if constexpr (!std::is_void_v<SlotVal>) {
-                        const auto* vals =
+                    const auto* keys_arr = static_cast<const SlotKey*>(slots_.primary);
+                    __builtin_prefetch(&keys_arr[s], 0, 1);
+                    if constexpr (!std::is_void_v<Value>) {
+                        const auto* vals_arr =
                             static_cast<const typename Accessor::ValStorage*>(slots_.secondary);
-                        __builtin_prefetch(&vals[s], 0, 1);
+                        __builtin_prefetch(&vals_arr[s], 0, 1);
                     }
                 } else {
                     const auto* entries = static_cast<const typename Accessor::AoSEntry*>(slots_.primary);
@@ -176,7 +158,7 @@ public:
                 }
             }
             if (step < n) {
-                const uint64_t h = hash_query_key_with_id(queries[step], seed_, hash_id_);
+                const uint64_t h = hash_key(keys[step], seed_, hash_func_);
                 const size_t b = ptr_fph_bucket_of(h, num_buckets_p1_, num_buckets_p2_);
                 ring[step % Lookahead].h = h;
                 ring[step % Lookahead].b = b;
@@ -192,7 +174,7 @@ public:
         return static_cast<double>(num_items_) / static_cast<double>(num_slots_);
     }
     [[nodiscard]] uint64_t seed() const noexcept { return seed_; }
-    [[nodiscard]] HashId hash_id() const noexcept { return hash_id_; }
+    [[nodiscard]] HashFunc hash_func() const noexcept { return hash_func_; }
     [[nodiscard]] uint64_t total_bytes() const noexcept { return total_bytes_; }
     [[nodiscard]] uint64_t checksum() const noexcept { return checksum_; }
 
@@ -208,19 +190,18 @@ private:
     uint64_t seed_ = 0;
     uint64_t total_bytes_ = 0;
     uint64_t checksum_ = 0;
-    HashId hash_id_ = HashId::kRapidMix64;
+    HashFunc hash_func_ = HashFunc::kRapidMix64;
 };
 
-/// Offline builder for EngineType::kPtrFph (supports direct/projected keys, Map/Set, AoS/SoA).
-template <SlotInt SlotKey, ValidSlotVal SlotVal, bool UseSoA>
+/// Offline builder for TableKind::kPtrFph.
+template <SlotKeyType SlotKey, SlotValueType Value, bool UseSoA>
 class PtrFphBuilder {
 public:
-    template <class ItemRange, class KProj>
-    static StatusOr<std::string> Build(const ItemRange& items, const KProj& kproj,
+    template <class ItemRange, class KeyOfFn>
+    static StatusOr<std::string> Build(const ItemRange& items, const KeyOfFn& key_of,
                                        double target_lf, double lambda, uint64_t seed_base,
-                                       HashId hash_id) {
-        if (target_lf <= 0.0 || target_lf > 0.99 || lambda <= 0.1 ||
-            !hash_id_supported_on_platform(hash_id)) {
+                                       HashFunc hash_func) {
+        if (target_lf <= 0.0 || target_lf > 0.99 || lambda <= 0.1 || !is_supported(hash_func)) {
             return Status::Error(StatusCode::kInvalidArgument, "invalid PtrFph build parameters");
         }
 
@@ -237,20 +218,20 @@ public:
         }
         const uint64_t num_buckets_p2 = num_buckets - num_buckets_p1;
 
-        auto layout_res = compute_layout<SlotKey, SlotVal, EngineType::kPtrFph, UseSoA>(
-            num_slots, num_buckets);
+        auto layout_res =
+            compute_layout<SlotKey, Value, TableKind::kPtrFph, UseSoA>(num_slots, num_buckets);
         if (!layout_res) {
             return layout_res.status();
         }
         const LayoutOffsets& off = layout_res.value();
 
-        std::string blob(static_cast<size_t>(off.total_bytes), '\0');
-        char* base = blob.data();
+        std::string table(static_cast<size_t>(off.total_bytes), '\0');
+        char* base = table.data();
         auto* pilots = reinterpret_cast<uint8_t*>(base + off.meta_or_tags_off);
         auto* meta = reinterpret_cast<uint8_t*>(base + off.second_meta_off);
-        MutableSlotAccessor<SlotKey, SlotVal, UseSoA> slots;
+        MutableSlotAccessor<SlotKey, Value, UseSoA> slots;
         slots.primary = base + off.primary_slots_off;
-        if constexpr (UseSoA && !std::is_void_v<SlotVal>) {
+        if constexpr (UseSoA && !std::is_void_v<Value>) {
             slots.secondary = base + off.secondary_vals_off;
         }
 
@@ -258,10 +239,10 @@ public:
             TableHeader hdr{};
             std::memcpy(hdr.magic, kMagic, sizeof(kMagic));
             hdr.version = kFormatVersion;
-            hdr.engine_type = static_cast<uint8_t>(EngineType::kPtrFph);
-            hdr.hash_id = static_cast<uint8_t>(hash_id);
+            hdr.table_kind = static_cast<uint8_t>(TableKind::kPtrFph);
+            hdr.hash_func = static_cast<uint8_t>(hash_func);
             hdr.key_size = sizeof(SlotKey);
-            hdr.val_size = slot_val_size<SlotVal>();
+            hdr.val_size = slot_value_size<Value>();
             hdr.flags = static_cast<uint8_t>((UseSoA ? kFlagSoA : 0u) | kFlagLittleEndian);
             hdr.reserved0 = 0;
             hdr.num_items = n;
@@ -275,7 +256,7 @@ public:
 
         if (n == 0) {
             write_header(seed_base);
-            return blob;
+            return table;
         }
 
         struct ItemInfo {
@@ -284,7 +265,7 @@ public:
         };
 
         auto extract_key = [](const auto& item) noexcept -> const SlotKey& {
-            if constexpr (std::is_void_v<SlotVal>) {
+            if constexpr (std::is_void_v<Value>) {
                 return item;
             } else {
                 return item.first;
@@ -307,8 +288,8 @@ public:
             const uint64_t seed = seed_base + attempt * 0x9e3779b97f4a7c15ull;
             std::fill(bucket_counts.begin(), bucket_counts.end(), 0u);
             for (uint64_t i = 0; i < n; ++i) {
-                const auto q = kproj(extract_key(items[i]));
-                const uint64_t h = hash_query_key_with_id(q, seed, hash_id);
+                const auto q = key_of(extract_key(items[i]));
+                const uint64_t h = hash_key(q, seed, hash_func);
                 item_hashes[i] = h;
                 const uint32_t b = static_cast<uint32_t>(
                     ptr_fph_bucket_of(h, num_buckets_p1, num_buckets_p2));
@@ -336,8 +317,8 @@ public:
                 for (uint32_t i = 0; i < sz; ++i) {
                     for (uint32_t j = i + 1; j < sz; ++j) {
                         if (b_items[i].h == b_items[j].h &&
-                            kproj(extract_key(items[b_items[i].item_idx])) ==
-                                kproj(extract_key(items[b_items[j].item_idx]))) {
+                            key_of(extract_key(items[b_items[i].item_idx])) ==
+                                key_of(extract_key(items[b_items[j].item_idx]))) {
                             return Status::Error(StatusCode::kDuplicateKey,
                                                  "duplicate key detected in PtrFph build");
                         }
@@ -469,7 +450,7 @@ public:
                         const size_t s = static_cast<size_t>(fastrange64(b_items[i].h ^ ph, num_slots));
                         const auto& item = items[b_items[i].item_idx];
                         meta[s] = tag8(b_items[i].h);
-                        if constexpr (std::is_void_v<SlotVal>) {
+                        if constexpr (std::is_void_v<Value>) {
                             slots.write_key(s, item);
                         } else {
                             slots.write_entry(s, item.first, item.second);
@@ -477,7 +458,7 @@ public:
                     }
                 }
                 write_header(seed);
-                return blob;
+                return table;
             }
         }
 

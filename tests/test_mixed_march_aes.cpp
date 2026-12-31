@@ -14,15 +14,13 @@
 
 static_assert(IMMHT_HAS_GXHASH == 1);
 
-immht::HashId noaes_default_hash_id() noexcept;
-immht::StatusOr<std::string> noaes_build_strings(immht::EngineType engine,
-                                                 immht::BuildOptions opts);
-immht::StatusCode noaes_attach_and_verify(immht::EngineType engine,
-                                          std::string_view blob) noexcept;
+immht::HashFunc noaes_default_hash_func() noexcept;
+immht::StatusOr<std::string> noaes_build_strings(immht::TableKind kind, immht::BuildOptions opts);
+immht::StatusCode noaes_attach_and_verify(immht::TableKind kind, std::string_view table) noexcept;
 immht::StatusCode noaes_lookup_in_ptr_view(
-    const immht::ImmutableMapView<uint64_t, uint64_t, immht::EngineType::kPtrFph>& view);
+    const immht::ImmutableMapView<uint64_t, uint64_t, immht::TableKind::kPtrFph>& view);
 immht::StatusCode noaes_lookup_in_cuckoo_view(
-    const immht::ImmutableMapView<uint64_t, uint64_t, immht::EngineType::kCuckooTag8>& view);
+    const immht::ImmutableMapView<uint64_t, uint64_t, immht::TableKind::kCuckoo>& view);
 
 namespace {
 
@@ -52,108 +50,108 @@ void build_test_dataset(std::string& arena,
     }
     const char* base = arena.data();
     items = spans;
-    for (const auto& [handle, val] : items) {
-        keys.emplace_back(base + immht::PackedStringRef::offset(handle),
-                          immht::PackedStringRef::length(handle));
+    for (const auto& [slot_key, val] : items) {
+        keys.emplace_back(base + immht::PackedStringRef::offset(slot_key),
+                          immht::PackedStringRef::length(slot_key));
     }
 }
 
-template <immht::EngineType Engine>
+template <immht::TableKind Kind>
 immht::StatusOr<std::string> aes_build_strings(immht::BuildOptions opts) {
     std::string arena;
     std::vector<std::pair<uint64_t, uint64_t>> items;
     std::vector<std::string_view> keys;
     build_test_dataset(arena, items, keys);
     const char* base = arena.data();
-    auto proj = [base](uint64_t h) noexcept -> std::string_view {
-        return {base + immht::PackedStringRef::offset(h), immht::PackedStringRef::length(h)};
+    auto key_of = [base](uint64_t k) noexcept -> std::string_view {
+        return {base + immht::PackedStringRef::offset(k), immht::PackedStringRef::length(k)};
     };
-    return immht::ImmutableMapBuilder<uint64_t, uint64_t, Engine>::Build(items, proj, opts);
+    return immht::ImmutableMapBuilder<uint64_t, uint64_t, Kind>::Build(items, key_of, opts);
 }
 
-template <immht::EngineType Engine>
-immht::StatusCode aes_attach_and_verify(std::string_view blob) {
+template <immht::TableKind Kind>
+immht::StatusCode aes_attach_and_verify(std::string_view table) {
     std::string arena;
     std::vector<std::pair<uint64_t, uint64_t>> items;
     std::vector<std::string_view> keys;
     build_test_dataset(arena, items, keys);
     const char* base = arena.data();
-    auto proj = [base](uint64_t h) noexcept -> std::string_view {
-        return {base + immht::PackedStringRef::offset(h), immht::PackedStringRef::length(h)};
+    auto key_of = [base](uint64_t k) noexcept -> std::string_view {
+        return {base + immht::PackedStringRef::offset(k), immht::PackedStringRef::length(k)};
     };
-    auto view_res = immht::ImmutableMapView<uint64_t, uint64_t, Engine>::Attach(blob);
+    auto view_res = immht::ImmutableMapView<uint64_t, uint64_t, Kind>::Attach(table);
     if (!view_res) {
         return view_res.status().code;
     }
     const auto& view = view_res.value();
     for (size_t i = 0; i < keys.size(); ++i) {
-        const uint64_t* v = view.find(keys[i], proj);
+        const uint64_t* v = view.find(keys[i], key_of);
         if (!v || *v != static_cast<uint64_t>(i * 17 + 3)) {
             return immht::StatusCode::kBuildFailed;
         }
     }
-    if (view.find(std::string_view("mixed_march_missing_key"), proj) != nullptr) {
+    if (view.find(std::string_view("mixed_march_missing_key"), key_of) != nullptr) {
         return immht::StatusCode::kBuildFailed;
     }
     // Pass live ImmutableMapView directly across TU boundary (-maes -> -mno-aes).
-    if constexpr (Engine == immht::EngineType::kPtrFph) {
+    if constexpr (Kind == immht::TableKind::kPtrFph) {
         return noaes_lookup_in_ptr_view(view);
     } else {
         return noaes_lookup_in_cuckoo_view(view);
     }
 }
 
-template <immht::EngineType Engine>
-void verify_engine() {
-    const immht::HashId expected_auto =
-        immht::cpu_supports_aes() ? immht::HashId::kGxHash64 : immht::HashId::kRapidHash64;
+template <immht::TableKind Kind>
+void verify_kind() {
+    const immht::HashFunc expected_auto =
+        immht::cpu_supports_aes() ? immht::HashFunc::kGxHash64 : immht::HashFunc::kRapidHash64;
 
-    // 1. Both TUs agree on runtime hardware capabilities & produce identical default blobs.
+    // 1. Both TUs agree on runtime hardware capabilities & produce identical default Tables.
     {
-        auto b_aes = aes_build_strings<Engine>(immht::BuildOptions{});
-        auto b_noaes = noaes_build_strings(Engine, immht::BuildOptions{});
-        REQUIRE(b_aes.ok() && b_noaes.ok());
-        REQUIRE(static_cast<immht::HashId>(b_aes.value()[offsetof(immht::TableHeader, hash_id)]) ==
+        auto t_aes = aes_build_strings<Kind>(immht::BuildOptions{});
+        auto t_noaes = noaes_build_strings(Kind, immht::BuildOptions{});
+        REQUIRE(t_aes.ok() && t_noaes.ok());
+        REQUIRE(static_cast<immht::HashFunc>(t_aes.value()[offsetof(immht::TableHeader, hash_func)]) ==
                 expected_auto);
-        REQUIRE(static_cast<immht::HashId>(b_noaes.value()[offsetof(immht::TableHeader, hash_id)]) ==
+        REQUIRE(static_cast<immht::HashFunc>(t_noaes.value()[offsetof(immht::TableHeader, hash_func)]) ==
                 expected_auto);
-        REQUIRE(aes_attach_and_verify<Engine>(b_aes.value()) == immht::StatusCode::kOk);
-        REQUIRE(noaes_attach_and_verify(Engine, b_aes.value()) == immht::StatusCode::kOk);
-        REQUIRE(aes_attach_and_verify<Engine>(b_noaes.value()) == immht::StatusCode::kOk);
-        REQUIRE(noaes_attach_and_verify(Engine, b_noaes.value()) == immht::StatusCode::kOk);
+        REQUIRE(aes_attach_and_verify<Kind>(t_aes.value()) == immht::StatusCode::kOk);
+        REQUIRE(noaes_attach_and_verify(Kind, t_aes.value()) == immht::StatusCode::kOk);
+        REQUIRE(aes_attach_and_verify<Kind>(t_noaes.value()) == immht::StatusCode::kOk);
+        REQUIRE(noaes_attach_and_verify(Kind, t_noaes.value()) == immht::StatusCode::kOk);
     }
 
     // 2. Explicit kRapidHash64 from either TU works across both TUs.
     {
         immht::BuildOptions opts;
-        opts.hash_id = immht::HashId::kRapidHash64;
-        auto b_aes = aes_build_strings<Engine>(opts);
-        auto b_noaes = noaes_build_strings(Engine, opts);
-        REQUIRE(b_aes.ok() && b_noaes.ok());
-        REQUIRE(static_cast<immht::HashId>(b_aes.value()[offsetof(immht::TableHeader, hash_id)]) ==
-                immht::HashId::kRapidHash64);
-        REQUIRE(aes_attach_and_verify<Engine>(b_noaes.value()) == immht::StatusCode::kOk);
-        REQUIRE(noaes_attach_and_verify(Engine, b_aes.value()) == immht::StatusCode::kOk);
+        opts.hash_func = immht::HashFunc::kRapidHash64;
+        auto t_aes = aes_build_strings<Kind>(opts);
+        auto t_noaes = noaes_build_strings(Kind, opts);
+        REQUIRE(t_aes.ok() && t_noaes.ok());
+        REQUIRE(static_cast<immht::HashFunc>(t_aes.value()[offsetof(immht::TableHeader, hash_func)]) ==
+                immht::HashFunc::kRapidHash64);
+        REQUIRE(aes_attach_and_verify<Kind>(t_noaes.value()) == immht::StatusCode::kOk);
+        REQUIRE(noaes_attach_and_verify(Kind, t_aes.value()) == immht::StatusCode::kOk);
     }
 
     // 3. Explicit kGxHash64 works across both TUs when runtime AES is supported.
     if (immht::cpu_supports_aes()) {
         immht::BuildOptions opts;
-        opts.hash_id = immht::HashId::kGxHash64;
-        auto b_noaes = noaes_build_strings(Engine, opts);
-        REQUIRE(b_noaes.ok());
-        REQUIRE(aes_attach_and_verify<Engine>(b_noaes.value()) == immht::StatusCode::kOk);
-        REQUIRE(noaes_attach_and_verify(Engine, b_noaes.value()) == immht::StatusCode::kOk);
+        opts.hash_func = immht::HashFunc::kGxHash64;
+        auto t_noaes = noaes_build_strings(Kind, opts);
+        REQUIRE(t_noaes.ok());
+        REQUIRE(aes_attach_and_verify<Kind>(t_noaes.value()) == immht::StatusCode::kOk);
+        REQUIRE(noaes_attach_and_verify(Kind, t_noaes.value()) == immht::StatusCode::kOk);
     }
 }
 
 }  // namespace
 
 int main() {
-    REQUIRE(immht::default_string_hash_id() == noaes_default_hash_id());
+    REQUIRE(immht::default_string_hash_func() == noaes_default_hash_func());
 
-    verify_engine<immht::EngineType::kPtrFph>();
-    verify_engine<immht::EngineType::kCuckooTag8>();
+    verify_kind<immht::TableKind::kPtrFph>();
+    verify_kind<immht::TableKind::kCuckoo>();
 
     std::printf("[test_mixed_march] Mixed -maes / -mno-aes target(\"aes\") single-ABI PASSED.\n");
     return 0;

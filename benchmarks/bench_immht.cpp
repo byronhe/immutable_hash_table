@@ -145,7 +145,7 @@ double measure_ns(size_t ops, size_t reps, Fn&& fn) {
     return ns / static_cast<double>(ops * reps);
 }
 
-template <immht::EngineType Engine>
+template <immht::TableKind Kind>
 void bench_w4_4m(uint64_t& sink) {
     constexpr size_t N = 4000000;
     constexpr size_t Q = 1000000;
@@ -162,13 +162,13 @@ void bench_w4_4m(uint64_t& sink) {
     }
 
     auto t0 = Clock::now();
-    auto blob_res = immht::ImmutableMapBuilder<uint64_t, uint64_t, Engine>::Build(items);
+    auto table_res = immht::ImmutableMapBuilder<uint64_t, uint64_t, Kind>::Build(items);
     double build_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-    if (!blob_res.ok()) {
-        std::cerr << "W4 build failed: " << blob_res.status().message << "\n";
+    if (!table_res.ok()) {
+        std::cerr << "W4 build failed: " << table_res.status().message << "\n";
         std::exit(1);
     }
-    auto view = immht::ImmutableMapView<uint64_t, uint64_t, Engine>::Attach(blob_res.value()).value();
+    auto view = immht::ImmutableMapView<uint64_t, uint64_t, Kind>::Attach(table_res.value()).value();
 
     // 100% verify hits and sampled misses before timing.
     for (size_t i = 0; i < Q; ++i) {
@@ -219,8 +219,8 @@ void bench_w4_4m(uint64_t& sink) {
         bv.push_back(measure_ns(Q, 1, run_batch_miss));
     }
     std::sort(bv.begin(), bv.end());
-    std::string ename = (Engine == immht::EngineType::kPtrFph) ? "ImmMap<PtrFph>" : "ImmMap<CuckooTag8>";
-    print_row(ename, static_cast<double>(blob_res.value().size()) / N, view.load_factor(), build_ms,
+    std::string ename = (Kind == immht::TableKind::kPtrFph) ? "ImmMap<PtrFph>" : "ImmMap<Cuckoo>";
+    print_row(ename, static_cast<double>(table_res.value().size()) / N, view.load_factor(), build_ms,
               hv, mv, xv, bv[3]);
 }
 
@@ -245,12 +245,12 @@ int main() {
             mix[i] = (i & 1) ? hits[i] : misses[i];
         }
         std::cout << "\n--- W1: HMMModel u32 -> Emit4 (16B, SoA, N=" << hmm.size() << ") ---\n";
-        for (auto eng : {immht::EngineType::kPtrFph, immht::EngineType::kCuckooTag8}) {
-            auto run_one = [&]<immht::EngineType E>() {
+        for (auto kind : {immht::TableKind::kPtrFph, immht::TableKind::kCuckoo}) {
+            auto run_one = [&]<immht::TableKind K>() {
                 auto t0 = Clock::now();
-                auto blob = immht::ImmutableMapBuilder<uint32_t, Emit4, E>::Build(hmm).value();
+                auto table = immht::ImmutableMapBuilder<uint32_t, Emit4, K>::Build(hmm).value();
                 double bms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                auto view = immht::ImmutableMapView<uint32_t, Emit4, E>::Attach(blob).value();
+                auto view = immht::ImmutableMapView<uint32_t, Emit4, K>::Attach(table).value();
                 std::vector<double> hv, mv, xv;
                 for (int r = 0; r < 7; ++r) {
                     hv.push_back(measure_ns(hits.size(), 10, [&]() {
@@ -269,11 +269,11 @@ int main() {
                         do_not_optimize(s);
                     }));
                 }
-                print_row(E == immht::EngineType::kPtrFph ? "ImmHMM<PtrFph>" : "ImmHMM<CuckooTag8>",
-                          static_cast<double>(blob.size()) / hmm.size(), view.load_factor(), bms, hv, mv, xv);
+                print_row(K == immht::TableKind::kPtrFph ? "ImmHMM<PtrFph>" : "ImmHMM<Cuckoo>",
+                          static_cast<double>(table.size()) / hmm.size(), view.load_factor(), bms, hv, mv, xv);
             };
-            if (eng == immht::EngineType::kPtrFph) run_one.operator()<immht::EngineType::kPtrFph>();
-            else run_one.operator()<immht::EngineType::kCuckooTag8>();
+            if (kind == immht::TableKind::kPtrFph) run_one.operator()<immht::TableKind::kPtrFph>();
+            else run_one.operator()<immht::TableKind::kCuckoo>();
         }
     }
 
@@ -310,14 +310,14 @@ int main() {
             return {abase + immht::PackedStringRef::offset(h), immht::PackedStringRef::length(h)};
         };
         std::cout << "\n--- W2: idf.utf8 PackedStringRef -> double (N=" << items.size() << ") ---\n";
-        auto run_w2_case = [&](immht::EngineType eng, immht::HashId hid, const char* label) {
-            auto run_typed = [&]<immht::EngineType E>() {
+        auto run_w2_case = [&](immht::TableKind kind, immht::HashFunc hf, const char* label) {
+            auto run_typed = [&]<immht::TableKind K>() {
                 immht::BuildOptions opts;
-                opts.hash_id = hid;
+                opts.hash_func = hf;
                 auto t0 = Clock::now();
-                auto blob = immht::ImmutableMapBuilder<uint64_t, double, E>::Build(items, proj, opts).value();
+                auto table = immht::ImmutableMapBuilder<uint64_t, double, K>::Build(items, proj, opts).value();
                 double bms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                auto view = immht::ImmutableMapView<uint64_t, double, E>::Attach(blob).value();
+                auto view = immht::ImmutableMapView<uint64_t, double, K>::Attach(table).value();
                 std::vector<double> hv, mv, xv;
                 for (int r = 0; r < 7; ++r) {
                     hv.push_back(measure_ns(hits.size(), 1, [&]() {
@@ -336,20 +336,20 @@ int main() {
                         do_not_optimize(s);
                     }));
                 }
-                print_row(label, static_cast<double>(blob.size()) / items.size(), view.load_factor(),
+                print_row(label, static_cast<double>(table.size()) / items.size(), view.load_factor(),
                           bms, hv, mv, xv);
             };
-            if (eng == immht::EngineType::kPtrFph) {
-                run_typed.operator()<immht::EngineType::kPtrFph>();
+            if (kind == immht::TableKind::kPtrFph) {
+                run_typed.operator()<immht::TableKind::kPtrFph>();
             } else {
-                run_typed.operator()<immht::EngineType::kCuckooTag8>();
+                run_typed.operator()<immht::TableKind::kCuckoo>();
             }
         };
-        run_w2_case(immht::EngineType::kPtrFph, immht::HashId::kRapidHash64, "ImmIdf<PtrFph,Rapid>");
-        run_w2_case(immht::EngineType::kCuckooTag8, immht::HashId::kRapidHash64, "ImmIdf<Cuckoo,Rapid>");
+        run_w2_case(immht::TableKind::kPtrFph, immht::HashFunc::kRapidHash64, "ImmIdf<PtrFph,Rapid>");
+        run_w2_case(immht::TableKind::kCuckoo, immht::HashFunc::kRapidHash64, "ImmIdf<Cuckoo,Rapid>");
         if (immht::cpu_supports_aes()) {
-            run_w2_case(immht::EngineType::kPtrFph, immht::HashId::kGxHash64, "ImmIdf<PtrFph,GxHash>");
-            run_w2_case(immht::EngineType::kCuckooTag8, immht::HashId::kGxHash64, "ImmIdf<Cuckoo,GxHash>");
+            run_w2_case(immht::TableKind::kPtrFph, immht::HashFunc::kGxHash64, "ImmIdf<PtrFph,GxHash>");
+            run_w2_case(immht::TableKind::kCuckoo, immht::HashFunc::kGxHash64, "ImmIdf<Cuckoo,GxHash>");
         }
     }
 
@@ -390,12 +390,12 @@ int main() {
             return {abase + immht::PackedStringRef::offset(h), immht::PackedStringRef::length(h)};
         };
         std::cout << "\n--- W3: stop_words Set<u64> (SoA, SlotVal=void, 10%H/90%M, N=" << keys.size() << ") ---\n";
-        for (auto eng : {immht::EngineType::kPtrFph, immht::EngineType::kCuckooTag8}) {
-            auto run_one = [&]<immht::EngineType E>() {
+        for (auto kind : {immht::TableKind::kPtrFph, immht::TableKind::kCuckoo}) {
+            auto run_one = [&]<immht::TableKind K>() {
                 auto t0 = Clock::now();
-                auto blob = immht::ImmutableSetBuilder<uint64_t, E>::Build(keys, proj).value();
+                auto table = immht::ImmutableSetBuilder<uint64_t, K>::Build(keys, proj).value();
                 double bms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                auto view = immht::ImmutableSetView<uint64_t, E>::Attach(blob).value();
+                auto view = immht::ImmutableSetView<uint64_t, K>::Attach(table).value();
                 std::vector<double> hv, mv, xv;
                 for (int r = 0; r < 7; ++r) {
                     hv.push_back(measure_ns(hits.size(), 500, [&]() {
@@ -414,18 +414,18 @@ int main() {
                         sink ^= c;
                     }));
                 }
-                print_row(E == immht::EngineType::kPtrFph ? "ImmSet<PtrFph>" : "ImmSet<CuckooTag8>",
-                          static_cast<double>(blob.size()) / keys.size(), view.load_factor(), bms, hv, mv, xv);
+                print_row(K == immht::TableKind::kPtrFph ? "ImmSet<PtrFph>" : "ImmSet<Cuckoo>",
+                          static_cast<double>(table.size()) / keys.size(), view.load_factor(), bms, hv, mv, xv);
             };
-            if (eng == immht::EngineType::kPtrFph) run_one.operator()<immht::EngineType::kPtrFph>();
-            else run_one.operator()<immht::EngineType::kCuckooTag8>();
+            if (kind == immht::TableKind::kPtrFph) run_one.operator()<immht::TableKind::kPtrFph>();
+            else run_one.operator()<immht::TableKind::kCuckoo>();
         }
     }
 
     // W4: 4M random u64->u64 DRAM-bound + batch prefetch
     std::cout << "\n--- W4: Random u64 -> u64 DRAM-bound (N=4,000,000, Q=1,000,000) ---\n";
-    bench_w4_4m<immht::EngineType::kPtrFph>(sink);
-    bench_w4_4m<immht::EngineType::kCuckooTag8>(sink);
+    bench_w4_4m<immht::TableKind::kPtrFph>(sink);
+    bench_w4_4m<immht::TableKind::kCuckoo>(sink);
 
     do_not_optimize(sink);
     return 0;

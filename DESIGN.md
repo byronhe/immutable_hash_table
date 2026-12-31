@@ -12,9 +12,10 @@
 | `Blob` | 连续无指针的自包含二进制数据块 (`Binary Large Object`). |
 | `Arena` | 紧凑只读字节缓冲池, 连续存放变长字符串或序列化对象, 哈希表槽位仅存其偏移句柄. |
 | `KV` | 键值对 (`Key-Value`). |
-| `SlotKey` / `SlotVal` | 物理写入哈希表槽位中的键 (`uint32_t` 或 `uint64_t`) 与值 (`uint32_t`, `uint64_t`, `void` 或定长 `POD` 结构体). |
-| `QueryKey` | 传入 `find()` 并送入哈希函数计算的逻辑查询键 (如 `std::string_view` 或整数键). |
-| `KeyHandle` / `ValHandle` | 当 `SlotKey` 或 `SlotVal` 编码为外部 `Arena` 偏移或数组下标时的句柄别名. |
+| `SlotKey` / `Value` | 物理写入 `Slot` 中的整数键 (`uint32_t` 或 `uint64_t`) 与值 (`uint32_t`, `uint64_t`, `void` 或定长 `POD` 结构体). |
+| `Key` | 传入 `find()` 并送入 `HashFunc` 计算的逻辑键 (直接表中 `Key == SlotKey`, 外部词典表中通过 `KeyOf` 从 `Arena` 还原为 `std::string_view`). |
+| `KeyOf` | 可调用对象, 将 `SlotKey` 映射为逻辑 `Key` (直接整型表默认为 `std::identity`). |
+| `TableKind` / `HashFunc` / `Layout` | 三项正交设计轴: 哈希表算法 (`kPtrFph`, `kCuckoo`), 散列函数 (`kRapidMix64`, `kRapidHash64`, `kGxHash64`), 槽存储排布 (`kAuto`, `kAoS`, `kSoA`). |
 | `PackedStringRef` | 将 48 位字节偏移与 16 位长度打包进 1 个 `uint64_t` 的紧凑字符串句柄. |
 | `POD` | 平凡可拷贝定长结构体 (`Plain Old Data`, 在 C++20 中满足 `std::is_trivially_copyable`). |
 | `AoS` / `SoA` | 结构体数组 (`Array of Structures`, `{key, val}` 交错存放) 与数组结构体 (`Structure of Arrays`, `keys[]` 与 `vals[]` 独立连续存放). |
@@ -207,9 +208,9 @@
 
 为保持代码极简并实现全库 100% header-only 免 LTO 满血内联, 字符串哈希基于上游 `rapidhash.h` 与转为纯头文件的 `gxhash.h`, 正式库收敛保留 **3 个哈希函数**:
 
-1. **整数键专用 (`HashId::kRapidMix64 = 1`)**: 直接调用上游 `rapidhash.h` 的 `rapid_mix(k ^ seed ^ rapid_secret[0], rapid_secret[1])`. 在 L2 驻留整数表 (W1) 中凭借无跨域 GPR 乘法 (`mulx` on x86-64, `mul`+`umulh` on arm64) 击败 `aesenc_u64_2r` (Miss 延迟 `3.46` vs `7.44 ns`, 领先 **2.15 倍**; Hit `6.56` vs `7.33 ns`), 且两条平台指令输出严格比特一致.
-2. **可移植与无 AES 字节切片/字符串哈希 (`HashId::kRapidHash64 = 2`)**: 直接调用上游 `rapidhash.h` 的 `rapidhashNano_withSeed(data, len, seed)`. 纯 GPR 64x64->128 位乘法混合, 针对绝大多数 `<512B` 词典/实体短字符串优化 (相比宽循环版 `rapidhash_withSeed` 在 `idf.utf8` 快约 `0.4–1.3 ns/key`), 无 AES 指令依赖 (`-mno-aes` 或无 AES 宿主机正常可用), 并且是 x86-64 与 arm64 跨平台共享二进制词典的推荐选项. `TableHeader::checksum` 全表多 MB 摘要则单独采用 `rapidhash_withSeed` (112B 宽循环).
-3. **硬件 AES 字符串加速哈希 (`HashId::kGxHash64 = 3`)**: 将上游 `smhasher/gxhash.{h,c}` 合并为纯内联头文件 `third_party/gxhash.h` (x86-64 统一采用 128-bit AES-NI 并标注 `__attribute__((target("aes")))`, ARM64 Linux 标注 `target("+crypto")`). 无需在头文件中用 `#ifdef __AES__` 裁剪分支, 从而保证开启或关闭 `-maes` 编译的不同 `.cpp` 链接进同一个二进制时类型与符号完全一致 (**零 ODR 冲突**, 且 `-maes` 编译单元仍可完全内联执行); `Build()` 与 `Attach()` 通过运行期 `cpu_supports_aes()` 检测宿主硬件 AES 能力 (若宿主机不支持硬件 AES, 则 `Build()` 默认选 `kRapidHash64`, `Attach()` 遇到 `kGxHash64` 返回 `StatusCode::kMetadataMismatch`).
+1. **整数键专用 (`HashFunc::kRapidMix64 = 1`)**: 直接调用上游 `rapidhash.h` 的 `rapid_mix(k ^ seed ^ rapid_secret[0], rapid_secret[1])`. 在 L2 驻留整数表 (W1) 中凭借无跨域 GPR 乘法 (`mulx` on x86-64, `mul`+`umulh` on arm64) 击败 `aesenc_u64_2r` (Miss 延迟 `3.46` vs `7.44 ns`, 领先 **2.15 倍**; Hit `6.56` vs `7.33 ns`), 且两条平台指令输出严格比特一致.
+2. **可移植与无 AES 字节切片/字符串哈希 (`HashFunc::kRapidHash64 = 2`)**: 直接调用上游 `rapidhash.h` 的 `rapidhashNano_withSeed(data, len, seed)`. 纯 GPR 64x64->128 位乘法混合, 针对绝大多数 `<512B` 词典/实体短字符串优化 (相比宽循环版 `rapidhash_withSeed` 在 `idf.utf8` 快约 `0.4–1.3 ns/key`), 无 AES 指令依赖 (`-mno-aes` 或无 AES 宿主机正常可用), 并且是 x86-64 与 arm64 跨平台共享二进制词典的推荐选项. `TableHeader::checksum` 全表多 MB 摘要则单独采用 `rapidhash_withSeed` (112B 宽循环).
+3. **硬件 AES 字符串加速哈希 (`HashFunc::kGxHash64 = 3`)**: 将上游 `smhasher/gxhash.{h,c}` 合并为纯内联头文件 `third_party/gxhash.h` (x86-64 统一采用 128-bit AES-NI 并标注 `__attribute__((target("aes")))`, ARM64 Linux 标注 `target("+crypto")`). 无需在头文件中用 `#ifdef __AES__` 裁剪分支, 从而保证开启或关闭 `-maes` 编译的不同 `.cpp` 链接进同一个二进制时类型与符号完全一致 (**零 ODR 冲突**, 且 `-maes` 编译单元仍可完全内联执行); `Build()` 与 `Attach()` 通过运行期 `cpu_supports_aes()` 检测宿主硬件 AES 能力 (若宿主机不支持硬件 AES, 则 `Build()` 默认选 `kRapidHash64`, `Attach()` 遇到 `kGxHash64` 返回 `StatusCode::kMetadataMismatch`). 需注意 `gxhash64` 接受 `int len` 上限, 因此**跨架构共享或无 AES 硬件场景**应显式指定 `HashFunc::kRapidHash64`.
 4. **强制位域隔离不变量**: `fastrange64(h, M) = ((unsigned __int128)h * M) >> 64` 消耗哈希值**最高位** `[64 - log2(M) .. 63]`. 因此任何 8 位指纹 `tag8(h)` **必须**取低 8 位 (`uint8_t t = h & 0xFF; return t ? t : 1;`), 若错用 `h >> 56`, 将导致同桶键的 `tag8` 高度重合 (本次原型实测初期即因此出现组内平均 10–48 次冗余键比较, 修正后降至 1.02–1.07 次).
 
 ### 3.6 Linux x86-64 与 macOS aarch64/arm64 跨平台兼容设计
@@ -415,8 +416,8 @@
 | `0x00` | 8 | `magic[8]` | 固定标识 `"IMMHTB1\0"` |
 | `0x08` | 8 | `checksum` | 覆盖 `[0x10..total_bytes)` 连续区间 (全部头部可变字段与载荷) 的单次 `rapidhash_withSeed` 校验和 |
 | `0x10` | 1 | `version` | 格式版本号 (`1`) |
-| `0x11` | 1 | `engine_type` | `1 = kPtrFph`, `2 = kCuckooTag8` |
-| `0x12` | 1 | `hash_id` | `1 = kRapidMix64`, `2 = kRapidHash64` (`rapidhashNano_withSeed`), `3 = kGxHash64` |
+| `0x11` | 1 | `table_kind` | `1 = kPtrFph`, `2 = kCuckoo` |
+| `0x12` | 1 | `hash_func` | `1 = kRapidMix64`, `2 = kRapidHash64` (`rapidhashNano_withSeed`), `3 = kGxHash64` |
 | `0x13` | 1 | `key_size` | `4` (`uint32_t`) 或 `8` (`uint64_t`) |
 | `0x14` | 2 | `val_size` | `0` (Set), `4` (`u32`), `8` (`u64`), 或定长 POD 结构体字节数 (如 `Emit4` 为 `16`) |
 | `0x16` | 1 | `flags` | bit 0: `kSoA`, bit 1: `kLittleEndian (1)` |
@@ -436,82 +437,83 @@
   1. 检查 `bytes.size() >= sizeof(TableHeader)` (128B) 且基址满足 `max(8, alignof(SlotVal))` 对齐要求 (`mmap` 页基址天然满足 64B 物理缓存行对齐; 内存中的 `std::string` 同样可直接挂载).
   2. 检查 `magic == "IMMHTB1\0"`、`version == 1`、`sizeof(TableHeader) <= total_bytes <= span.size()`.
   3. 无条件执行全表摘要校验: 以固定种子对 16B 对齐的 `[0x10..total_bytes)` 连续区间调用**单次** 64 位 `rapidhash_withSeed`, 若与 `checksum` 不一致立即返回 `StatusCode::kChecksumMismatch`, 防止静默损坏进入查询阶段.
-  4. 检查 `reserved0 == 0`、`reserved1[0..6] == 0`, 且 `engine_type`, `hash_id`, `key_size`, `val_size`, `flags & kSoA` 与模板实参严格匹配.
+  4. 检查 `reserved0 == 0`、`reserved1[0..6] == 0`, 且 `table_kind`, `hash_func` (是否被宿主机支持), `key_size`, `val_size`, `flags & kSoA` 与模板实参严格匹配.
   5. 检查 `num_slots >= num_items`, `num_buckets >= 2`, `num_buckets_p1 < num_buckets`, 以及各内部数组按对齐偏移计算的结束位置严格等于 `total_bytes`, 防止截断或畸形数据越界读取.
 
 ---
 
 ## 6. 术语定义, C++20 API 与零开销投影接口设计
 
-### 6.1 核心术语定义
+### 6.1 核心术语定义 (完整术语表见 `CONTEXT.md`)
 
-本节在第 0.1 节术语表基础上说明接口选名依据. 在支持外部字符串与自定义结构体的间接静态哈希表中, 必须明确区分物理存储在槽位中的整数与用户逻辑查询的键值. 对比备选术语 (`StoredKey`, `KeyId`, `KeyHandle`, `SlotKey`) 后锁定如下命名体系:
+围绕三条正交轴 (`TableKind` / `HashFunc` / `Layout`) 收拢术语, 严格区分物理槽内整数 (`SlotKey`) 与参与散列判等的逻辑键 (`Key`), 统一通过 `KeyOf` (直接表为 `std::identity`) 消除 `direct`/`projected` 双重概念:
 
 | 术语 | 含义与类型 | 选用理由 |
 | --- | --- | --- |
-| **`SlotKey`** (物理槽键) | 实际写入哈希表主槽中的 `uint32_t` 或 `uint64_t` | 直接对应槽位存储空间与 `key_size` 字段, 语义比 `StoredKey` 更贴合扁平内存布局 |
-| **`SlotVal`** (物理槽值) | 实际写入哈希表主槽中的 `uint32_t`, `uint64_t`, `void` 或定长 POD 结构体 (如 `Emit4`) | 与 `SlotKey` 成对, 涵盖内联定长结构与外部偏移句柄两种用法 |
-| **`QueryKey`** (逻辑查询键) | 传入 `find()` 并送入哈希函数计算的逻辑键 (直接映射中等于 `SlotKey`; 间接映射中为 `std::string_view` 或结构体视图) | 清晰区分"被哈希与比较的逻辑对象"和"槽内保存的物理整数" |
-| **`KeyHandle` / `ValHandle`** (键/值句柄) | 当 `SlotKey` 或 `SlotVal` 不直接表达业务主键/值, 而是编码为外部 Arena 偏移或数组下标 (如 `PackedStringRef`) 时的领域别名 | 语义直观, 避免直接称作 `Offset` (因其常同时打包了偏移与长度) 或 `Id` (容易与业务主键混淆) |
+| **`SlotKey`** (物理槽键) | 实际写入哈希表主槽中的整数 (`uint32_t` 或 `uint64_t`) | 直接对应槽位存储空间与 `key_size` 字段, 语义比 `StoredKey` 更贴合扁平内存布局 |
+| **`Value`** (物理槽值) | 实际写入哈希表主槽中的 `uint32_t`, `uint64_t`, `void` 或定长 POD 结构体 (如 `Emit4`) | 与 `SlotKey` 成对, 涵盖内联定长结构与外部偏移句柄两种用法 |
+| **`Key`** (逻辑键) | 传入 `find()` 并送入 `HashFunc` 计算的逻辑键 (直接表中等于 `SlotKey`; 外部表中为 `std::string_view` 等视图) | 清晰区分“被哈希与判等的逻辑对象”和“槽内保存的物理整数”, 无需引入 `QueryKey`/`ByteSliceKey` |
+| **`KeyOf`** (键提取器) | 可调用对象 `KeyOf<Fn, SlotKey>`, 将 `SlotKey` 映射为 `Key` (直接表默认 `std::identity`) | 对齐 C++ 容器惯例, 把直接查找与外部 `Arena` 查找统一为同一条代码路径 |
 
-### 6.2 核心 Concepts 与投影封装
+### 6.2 核心 Concepts 与基础类型
 
 ```cpp
 namespace immht {
 
-enum class EngineType : uint8_t { kPtrFph = 1, kCuckooTag8 = 2 };
-enum class HashId     : uint8_t { kAuto = 0, kRapidMix64 = 1, kRapidHash64 = 2, kGxHash64 = 3 };
-enum class LayoutMode : uint8_t { kAuto = 0, kAoS = 1, kSoA = 2 };
+enum class TableKind : uint8_t { kPtrFph = 1, kCuckoo = 2 };
+enum class HashFunc  : uint8_t { kRapidMix64 = 1, kRapidHash64 = 2, kGxHash64 = 3 };
+enum class Layout    : uint8_t { kAuto = 0, kAoS = 1, kSoA = 2 };
 
 template <class T>
-concept SlotInt = std::same_as<T, uint32_t> || std::same_as<T, uint64_t>;
+concept SlotKeyType = std::same_as<T, uint32_t> || std::same_as<T, uint64_t>;
 
 template <class T>
-concept ValidSlotVal = std::is_void_v<T> ||
+concept SlotValueType = std::is_void_v<T> ||
     (std::is_trivially_copyable_v<T> && sizeof(T) <= 65535 && alignof(T) <= 64);
 
-// 打包 KeyHandle: 高 48 位偏移 (最大 256TB), 低 16 位长度 (最大 64KB)
+// 打包 SlotKey: 高 48 位偏移 (最大 256TB), 低 16 位长度 (最大 64KB)
 struct PackedStringRef {
     static constexpr uint64_t pack(uint64_t offset, uint16_t len) noexcept {
         return (offset << 16) | static_cast<uint64_t>(len);
     }
-    static constexpr uint64_t offset(uint64_t handle) noexcept { return handle >> 16; }
-    static constexpr uint16_t length(uint64_t handle) noexcept { return static_cast<uint16_t>(handle & 0xFFFFu); }
+    static constexpr uint64_t offset(uint64_t slot_key) noexcept { return slot_key >> 16; }
+    static constexpr uint16_t length(uint64_t slot_key) noexcept { return static_cast<uint16_t>(slot_key & 0xFFFFu); }
 };
 
 template <class Fn, class SlotKey>
-concept KeyProjector = requires(const Fn& fn, SlotKey handle) {
-    { fn(handle) }; // 例如返回 std::string_view 或 uint64_t/uint32_t 整数视图
+concept KeyOf = requires(const Fn& fn, SlotKey slot_key) {
+    { fn(slot_key) }; // 例如返回 std::string_view 或 uint64_t/uint32_t 整数
 };
 
-template <class Fn, class SlotVal>
-concept ValueProjector = requires(const Fn& fn, const SlotVal& v) {
-    { fn(v) };
+struct BuildOptions {
+    double target_load_factor = 0.0;
+    double ptr_fph_lambda = 2.6;
+    uint64_t seed_base = 0;
+    std::optional<HashFunc> hash_func = std::nullopt; // 缺省时按运行期硬件能力自动选取
 };
 
 } // namespace immht
 ```
 
-- **Lambda 与 `std::function` 统一支持**. 视图类与查询方法模板参数直接约束 `KeyProjector` / `ValueProjector`. 传入无捕获或小捕获 `lambda` 时编译器完全内联 (零虚表, 零堆分配); 若调用方出于接口抽象需要传入 `std::function<std::string_view(uint64_t)>`, 同样自动满足 concept 约束.
-- **默认哈希分派**: 若 `QueryKey` 可隐式转换为 `std::string_view`, 自动绑定 `HashId::kGxHash64`; 若为 `uint32_t` / `uint64_t` `SlotKey` 直接查询, 自动绑定 `HashId::kRapidMix64`.
+- **Lambda 与 `std::function` 统一支持**. 视图类与查询方法模板参数直接约束 `KeyOf`. 传入无捕获或小捕获 `lambda` 时编译器完全内联 (零虚表, 零堆分配); 若调用方出于接口抽象需要传入 `std::function<std::string_view(uint64_t)>`, 同样自动满足 concept 约束.
+- **默认哈希分派**: 若 `Key` 可隐式转换为 `std::string_view` 且未显式指定 `BuildOptions::hash_func`, 由 `cpu_supports_aes()` 自动选取 `HashFunc::kGxHash64` 或 `HashFunc::kRapidHash64`; 若为 `uint32_t` / `uint64_t`, 自动选取 `HashFunc::kRapidMix64`.
 
 ### 6.3 视图与构建器接口草图
 
 ```cpp
-template <SlotInt SlotKey, ValidSlotVal SlotVal = void, EngineType Engine = EngineType::kPtrFph,
-          LayoutMode Layout = LayoutMode::kAuto>
+template <SlotKeyType SlotKey, SlotValueType Value = void, TableKind Kind = TableKind::kPtrFph,
+          Layout TableLayout = Layout::kAuto>
 class ImmutableMapView {
 public:
-    // 边界与全表摘要校验并零拷贝挂载; table_bytes 可来自 std::string, mmap 区段或 FlatBuffers Vector64
-    [[nodiscard]] static StatusOr<ImmutableMapView> Attach(
-        std::string_view table_bytes) noexcept;
+    // 边界与全表摘要校验并零拷贝挂载; table 可来自 std::string, mmap 区段或 FlatBuffers Vector64
+    [[nodiscard]] static StatusOr<ImmutableMapView> Attach(std::string_view table) noexcept;
 
-    // 1) 直接整数键查询 (SlotVal != void 返回 const SlotVal*, SlotVal == void 返回 bool)
+    // 1) 直接整数键查询 (Value != void 返回 const Value*, Value == void 返回 bool)
     [[nodiscard]] auto find(SlotKey key) const noexcept;
 
-    // 2) 逻辑 QueryKey (如 std::string_view) + KeyProjector (SlotKey -> std::string_view)
-    template <class QueryKey, KeyProjector<SlotKey> KProj, class ValProj = std::identity>
-    [[nodiscard]] auto find(const QueryKey& query, const KProj& kproj, const ValProj& vproj = {}) const noexcept;
+    // 2) 逻辑 Key (如 std::string_view) + KeyOf (SlotKey -> Key)
+    template <class Key, KeyOf<SlotKey> KeyOfFn>
+    [[nodiscard]] auto find(const Key& key, const KeyOfFn& key_of) const noexcept;
 
     // 3) 批量预取查询 (重叠多次 L3/DRAM 读延迟, PtrFph 支持无分支流水预取)
     template <size_t Lookahead = 16, class QueryKey, KeyProjector<SlotKey> KProj, class Callback>
@@ -530,19 +532,19 @@ public:
 // std::string_view table_bytes, std::string_view string_arena
 auto table = immht::ImmutableMapView<uint64_t, double>::Attach(table_bytes).value();
 
-// 1. 零开销 lambda 投影 (KeyHandle -> std::string_view)
+// 1. 零开销 lambda KeyOf (SlotKey -> std::string_view)
 const char* arena_base = string_arena.data();
-auto key_proj = [arena_base](uint64_t handle) noexcept -> std::string_view {
-    return {arena_base + immht::PackedStringRef::offset(handle),
-            immht::PackedStringRef::length(handle)};
+auto key_of = [arena_base](uint64_t slot_key) noexcept -> std::string_view {
+    return {arena_base + immht::PackedStringRef::offset(slot_key),
+            immht::PackedStringRef::length(slot_key)};
 };
-if (const double* idf = table.find(std::string_view("电子邮件"), key_proj)) {
+if (const double* idf = table.find(std::string_view("电子邮件"), key_of)) {
     use(*idf);
 }
 
 // 2. 也可无缝传入 std::function (如跨模块虚接口边界)
-std::function<std::string_view(uint64_t)> fn_proj = key_proj;
-auto res = table.find(std::string_view("分词"), fn_proj);
+std::function<std::string_view(uint64_t)> fn_key_of = key_of;
+auto res = table.find(std::string_view("分词"), fn_key_of);
 ```
 
 ---

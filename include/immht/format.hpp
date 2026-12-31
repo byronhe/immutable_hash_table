@@ -1,13 +1,11 @@
 #pragma once
 
 #include <algorithm>
-#include <bit>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
-#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -16,14 +14,14 @@
 
 namespace immht {
 
-/// Storage engine selector persisted in TableHeader.engine_type.
-enum class EngineType : uint8_t {
+/// Static hash table structure selector persisted in TableHeader.table_kind.
+enum class TableKind : uint8_t {
     kPtrFph = 1,
-    kCuckooTag8 = 2,
+    kCuckoo = 2,
 };
 
-/// Slot layout policy (auto switches to SoA when SlotVal is void or differs in size/align from SlotKey).
-enum class LayoutMode : uint8_t {
+/// Slot storage arrangement policy (auto switches to SoA when Value is void or differs from SlotKey).
+enum class Layout : uint8_t {
     kAuto = 0,
     kAoS = 1,
     kSoA = 2,
@@ -35,58 +33,23 @@ inline constexpr uint8_t kFlagSoA = 1u << 0;
 inline constexpr uint8_t kFlagLittleEndian = 1u << 1;
 inline constexpr uint64_t kTableChecksumSeed = 0x696d6d68745f636bull;
 
-/// Physical integer key constraint for slots.
+/// Physical fixed-width integer stored in each Slot.
 template <class T>
-concept SlotInt = std::same_as<T, uint32_t> || std::same_as<T, uint64_t>;
+concept SlotKeyType = std::same_as<T, uint32_t> || std::same_as<T, uint64_t>;
 
-/// Constraint for slot values (void for Set views, or trivially copyable POD <= 65535B).
+/// Value stored in each Slot (void for Set views, or trivially copyable POD <= 65535B).
 template <class T>
-concept ValidSlotVal =
+concept SlotValueType =
     std::is_void_v<T> ||
-    (std::is_trivially_copyable_v<T> && sizeof(T) > 0 && sizeof(T) <= 65535 && alignof(T) <= 64);
+    (std::is_trivially_copyable_v<T> && sizeof(T) <= 65535 && alignof(T) <= 64);
 
-/// Returns 0 for void Set values or sizeof(SlotVal) for map values without triggering sizeof(void).
-template <class SlotVal>
-consteval uint16_t slot_val_size() noexcept {
-    if constexpr (std::is_void_v<SlotVal>) {
-        return 0u;
-    } else {
-        return static_cast<uint16_t>(sizeof(SlotVal));
-    }
-}
-
-/// Minimum base pointer alignment required for safe unmasked typed access on attached memory.
-template <SlotInt SlotKey, ValidSlotVal SlotVal>
-consteval size_t required_base_alignment() noexcept {
-    size_t req = alignof(uint64_t);
-    if constexpr (!std::is_void_v<SlotVal>) {
-        req = std::max(req, alignof(SlotVal));
-    }
-    return req;
-}
-
-/// Resolves whether a type/layout combination uses Structure-of-Arrays (SoA).
-template <SlotInt SlotKey, ValidSlotVal SlotVal, LayoutMode Layout>
-consteval bool resolve_use_soa() noexcept {
-    if constexpr (std::is_void_v<SlotVal>) {
-        static_assert(Layout != LayoutMode::kAoS, "Set view (SlotVal = void) requires SoA or Auto layout");
-        return true;
-    } else if constexpr (Layout == LayoutMode::kSoA) {
-        return true;
-    } else if constexpr (Layout == LayoutMode::kAoS) {
-        return false;
-    } else {
-        return (sizeof(SlotKey) != sizeof(SlotVal)) || (alignof(SlotKey) != alignof(SlotVal));
-    }
-}
-
-/// Self-contained 128-byte header at offset 0 of every immutable hash table blob.
-struct TableHeader {
+/// Self-describing 128-byte header placed at byte offset 0 of every serialized Table.
+struct alignas(64) TableHeader {
     uint8_t magic[8];
     uint64_t checksum;
     uint8_t version;
-    uint8_t engine_type;
-    uint8_t hash_id;
+    uint8_t table_kind;
+    uint8_t hash_func;
     uint8_t key_size;
     uint16_t val_size;
     uint8_t flags;
@@ -105,8 +68,8 @@ static_assert(std::is_trivially_copyable_v<TableHeader>);
 static_assert(offsetof(TableHeader, magic) == 0x00);
 static_assert(offsetof(TableHeader, checksum) == 0x08);
 static_assert(offsetof(TableHeader, version) == 0x10);
-static_assert(offsetof(TableHeader, engine_type) == 0x11);
-static_assert(offsetof(TableHeader, hash_id) == 0x12);
+static_assert(offsetof(TableHeader, table_kind) == 0x11);
+static_assert(offsetof(TableHeader, hash_func) == 0x12);
 static_assert(offsetof(TableHeader, key_size) == 0x13);
 static_assert(offsetof(TableHeader, val_size) == 0x14);
 static_assert(offsetof(TableHeader, flags) == 0x16);
@@ -119,16 +82,62 @@ static_assert(offsetof(TableHeader, seed) == 0x38);
 static_assert(offsetof(TableHeader, total_bytes) == 0x40);
 static_assert(offsetof(TableHeader, reserved1) == 0x48);
 
+/// Computes single 64-bit full rapidhash digest over the contiguous range [0x10 .. table.size()).
+[[nodiscard]] inline uint64_t compute_table_checksum(std::string_view table) noexcept {
+    const auto covered = table.substr(offsetof(TableHeader, version));
+    return detail::rapidhash64_bulk_with_seed(covered.data(), covered.size(), kTableChecksumSeed);
+}
+
+/// Writes a serialized Table to disk for direct mmap() loading.
+inline Status write_table_file(const char* path, std::string_view table) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return Status::Error(StatusCode::kInvalidArgument, "failed to open output file");
+    }
+    out.write(table.data(), static_cast<std::streamsize>(table.size()));
+    if (!out.good()) {
+        return Status::Error(StatusCode::kBuildFailed, "failed while writing table to file");
+    }
+    return Status::Ok();
+}
+
+namespace detail {
+
 inline constexpr size_t kChecksumDataOffset = offsetof(TableHeader, version);
 static_assert(kChecksumDataOffset == 0x10);
 
-/// Computes single 64-bit full rapidhash digest over the contiguous range [0x10 .. blob.size()).
-[[nodiscard]] inline uint64_t compute_table_checksum(std::string_view blob) noexcept {
-    const auto covered = blob.substr(kChecksumDataOffset);
-    return rapidhash64_bulk_with_seed(covered.data(), covered.size(), kTableChecksumSeed);
+template <class Value>
+consteval uint16_t slot_value_size() noexcept {
+    if constexpr (std::is_void_v<Value>) {
+        return 0;
+    } else {
+        return static_cast<uint16_t>(sizeof(Value));
+    }
 }
 
-/// Zeroes reserved fields, computes full-table checksum over [0x10..total_bytes), and writes TableHeader to base.
+template <SlotKeyType SlotKey, SlotValueType Value>
+consteval size_t required_base_alignment() noexcept {
+    if constexpr (std::is_void_v<Value>) {
+        return std::max<size_t>(alignof(uint64_t), alignof(SlotKey));
+    } else {
+        return std::max<size_t>(alignof(uint64_t), std::max(alignof(SlotKey), alignof(Value)));
+    }
+}
+
+template <SlotKeyType SlotKey, SlotValueType Value, Layout TableLayout>
+consteval bool resolve_use_soa() noexcept {
+    if constexpr (std::is_void_v<Value>) {
+        static_assert(TableLayout != Layout::kAoS, "Set view (Value = void) requires SoA or Auto layout");
+        return true;
+    } else if constexpr (TableLayout == Layout::kAoS) {
+        return false;
+    } else if constexpr (TableLayout == Layout::kSoA) {
+        return true;
+    } else {
+        return sizeof(SlotKey) != sizeof(Value) || alignof(SlotKey) != alignof(Value);
+    }
+}
+
 inline void finalize_table_header(char* base, TableHeader& hdr) noexcept {
     hdr.reserved0 = 0;
     for (uint64_t& r : hdr.reserved1) {
@@ -141,28 +150,25 @@ inline void finalize_table_header(char* base, TableHeader& hdr) noexcept {
     std::memcpy(base + offsetof(TableHeader, checksum), &hdr.checksum, sizeof(hdr.checksum));
 }
 
-/// Interleaved AoS entry used when SlotKey and SlotVal are stored side by side.
-template <class SlotKey, class SlotVal>
+template <class SlotKey, class Value>
 struct AoSSlot {
     SlotKey k;
-    SlotVal v;
+    Value v;
 };
 
-/// Dummy placeholder for CuckooTag8 bucket when UseSoA = true so type traits remain well-formed.
-template <class SlotKey, class SlotVal, bool UseSoA>
+template <class SlotKey, class Value, bool UseSoA>
 struct SlotStorage {
-    using ValStorage = std::conditional_t<std::is_void_v<SlotVal>, uint8_t, SlotVal>;
+    using ValStorage = std::conditional_t<std::is_void_v<Value>, uint8_t, Value>;
     using AoSEntry = AoSSlot<SlotKey, ValStorage>;
 };
 
-/// Non-owning read-only accessor abstracting AoS and SoA slot indexing.
-template <class SlotKey, class SlotVal, bool UseSoA>
+template <class SlotKey, class Value, bool UseSoA>
 struct ConstSlotAccessor {
-    using ValStorage = std::conditional_t<std::is_void_v<SlotVal>, uint8_t, SlotVal>;
+    using ValStorage = std::conditional_t<std::is_void_v<Value>, uint8_t, Value>;
     using AoSEntry = AoSSlot<SlotKey, ValStorage>;
 
-    const void* primary = nullptr;   // AoSEntry* if !UseSoA, SlotKey* if UseSoA
-    const void* secondary = nullptr; // nullptr if !UseSoA or void, ValStorage* otherwise
+    const void* primary = nullptr;
+    const void* secondary = nullptr;
 
     [[nodiscard]] inline const SlotKey& key_at(size_t idx) const noexcept {
         if constexpr (UseSoA) {
@@ -172,10 +178,9 @@ struct ConstSlotAccessor {
         }
     }
 
-    [[nodiscard]] inline const SlotVal* val_ptr_at(size_t idx) const noexcept {
-        if constexpr (std::is_void_v<SlotVal>) {
-            return nullptr;
-        } else if constexpr (UseSoA) {
+    [[nodiscard]] inline const ValStorage* val_ptr_at(size_t idx) const noexcept
+        requires(!std::is_void_v<Value>) {
+        if constexpr (UseSoA) {
             return &static_cast<const ValStorage*>(secondary)[idx];
         } else {
             return &static_cast<const AoSEntry*>(primary)[idx].v;
@@ -183,10 +188,9 @@ struct ConstSlotAccessor {
     }
 };
 
-/// Non-owning mutable accessor abstracting AoS and SoA slot writes during table build.
-template <class SlotKey, class SlotVal, bool UseSoA>
+template <class SlotKey, class Value, bool UseSoA>
 struct MutableSlotAccessor {
-    using ValStorage = std::conditional_t<std::is_void_v<SlotVal>, uint8_t, SlotVal>;
+    using ValStorage = std::conditional_t<std::is_void_v<Value>, uint8_t, Value>;
     using AoSEntry = AoSSlot<SlotKey, ValStorage>;
 
     void* primary = nullptr;
@@ -200,9 +204,9 @@ struct MutableSlotAccessor {
         }
     }
 
-    template <class V = SlotVal>
+    template <class V = Value>
     inline void write_entry(size_t idx, SlotKey k, const V& v) const noexcept
-        requires(!std::is_void_v<V>) {
+        requires(!std::is_void_v<Value>) {
         if constexpr (UseSoA) {
             static_cast<SlotKey*>(primary)[idx] = k;
             static_cast<ValStorage*>(secondary)[idx] = v;
@@ -212,17 +216,15 @@ struct MutableSlotAccessor {
     }
 };
 
-/// Computed 64-byte-aligned byte offsets for all sections inside a table blob.
 struct LayoutOffsets {
     uint64_t meta_or_tags_off = sizeof(TableHeader);
-    uint64_t second_meta_off = sizeof(TableHeader);  // Only used by PtrFph (meta[num_slots])
+    uint64_t second_meta_off = sizeof(TableHeader);
     uint64_t primary_slots_off = sizeof(TableHeader);
     uint64_t secondary_vals_off = 0;
     uint64_t total_bytes = sizeof(TableHeader);
 };
 
-/// Verified TableHeader and section byte offsets returned by validate_blob().
-struct ValidatedBlob {
+struct ValidatedTable {
     TableHeader header{};
     LayoutOffsets offsets{};
 };
@@ -243,15 +245,14 @@ struct ValidatedBlob {
     return !__builtin_add_overflow(a, b, &out);
 }
 
-/// Computes overflow-checked section offsets for a given engine, slot count, and bucket count.
-template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
+template <SlotKeyType SlotKey, SlotValueType Value, TableKind Kind, bool UseSoA>
 [[nodiscard]] inline StatusOr<LayoutOffsets> compute_layout(uint64_t num_slots,
                                                             uint64_t num_buckets) noexcept {
-    using Accessor = SlotStorage<SlotKey, SlotVal, UseSoA>;
+    using Storage = SlotStorage<SlotKey, Value, UseSoA>;
     LayoutOffsets off;
     uint64_t cursor = sizeof(TableHeader);
 
-    if constexpr (Engine == EngineType::kPtrFph) {
+    if constexpr (Kind == TableKind::kPtrFph) {
         off.meta_or_tags_off = cursor;
         uint64_t pilots_aligned = 0;
         if (!checked_align_up_64(num_buckets, pilots_aligned) ||
@@ -280,7 +281,7 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
     if constexpr (!UseSoA) {
         uint64_t slots_bytes = 0;
         uint64_t slots_aligned = 0;
-        if (!checked_mul_u64(num_slots, sizeof(typename Accessor::AoSEntry), slots_bytes) ||
+        if (!checked_mul_u64(num_slots, sizeof(typename Storage::AoSEntry), slots_bytes) ||
             !checked_align_up_64(slots_bytes, slots_aligned) ||
             !checked_add_u64(cursor, slots_aligned, cursor)) {
             return Status::Error(StatusCode::kCorruptLayout, "AoS slots size overflow");
@@ -294,11 +295,11 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
             !checked_add_u64(cursor, keys_aligned, cursor)) {
             return Status::Error(StatusCode::kCorruptLayout, "SoA keys size overflow");
         }
-        if constexpr (!std::is_void_v<SlotVal>) {
+        if constexpr (!std::is_void_v<Value>) {
             off.secondary_vals_off = cursor;
             uint64_t vals_bytes = 0;
             uint64_t vals_aligned = 0;
-            if (!checked_mul_u64(num_slots, sizeof(SlotVal), vals_bytes) ||
+            if (!checked_mul_u64(num_slots, sizeof(Value), vals_bytes) ||
                 !checked_align_up_64(vals_bytes, vals_aligned) ||
                 !checked_add_u64(cursor, vals_aligned, cursor)) {
                 return Status::Error(StatusCode::kCorruptLayout, "SoA vals size overflow");
@@ -310,19 +311,18 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
     return off;
 }
 
-/// Validates a serialized table view and verifies the full-table checksum before attaching.
-template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
-[[nodiscard]] inline StatusOr<ValidatedBlob> validate_blob(std::string_view bytes) noexcept {
-    if (bytes.size() < sizeof(TableHeader)) {
+template <SlotKeyType SlotKey, SlotValueType Value, TableKind Kind, bool UseSoA>
+[[nodiscard]] inline StatusOr<ValidatedTable> validate_table(std::string_view table) noexcept {
+    if (table.size() < sizeof(TableHeader)) {
         return Status::Error(StatusCode::kBufferTooSmall, "buffer smaller than 128-byte TableHeader");
     }
-    constexpr size_t kReqAlign = required_base_alignment<SlotKey, SlotVal>();
-    if ((reinterpret_cast<uintptr_t>(bytes.data()) & (kReqAlign - 1u)) != 0) {
+    constexpr size_t kReqAlign = required_base_alignment<SlotKey, Value>();
+    if ((reinterpret_cast<uintptr_t>(table.data()) & (kReqAlign - 1u)) != 0) {
         return Status::Error(StatusCode::kUnalignedBuffer, "table base pointer violates alignment");
     }
 
     TableHeader hdr{};
-    std::memcpy(&hdr, bytes.data(), sizeof(TableHeader));
+    std::memcpy(&hdr, table.data(), sizeof(TableHeader));
 
     if (std::memcmp(hdr.magic, kMagic, sizeof(kMagic)) != 0) {
         return Status::Error(StatusCode::kBadMagic, "invalid TableHeader magic");
@@ -333,10 +333,10 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
     if (hdr.total_bytes < sizeof(TableHeader)) {
         return Status::Error(StatusCode::kCorruptLayout, "header total_bytes smaller than TableHeader");
     }
-    if (hdr.total_bytes > bytes.size()) {
+    if (hdr.total_bytes > table.size()) {
         return Status::Error(StatusCode::kBufferTooSmall, "buffer smaller than TableHeader total_bytes");
     }
-    if (compute_table_checksum(bytes.substr(0, static_cast<size_t>(hdr.total_bytes))) != hdr.checksum) {
+    if (compute_table_checksum(table.substr(0, static_cast<size_t>(hdr.total_bytes))) != hdr.checksum) {
         return Status::Error(StatusCode::kChecksumMismatch, "full-table checksum mismatch");
     }
     if (hdr.reserved0 != 0) {
@@ -347,17 +347,17 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
             return Status::Error(StatusCode::kCorruptLayout, "non-zero reserved1 field in TableHeader");
         }
     }
-    if (hdr.engine_type != static_cast<uint8_t>(Engine)) {
-        return Status::Error(StatusCode::kMetadataMismatch, "engine_type mismatch");
+    if (hdr.table_kind != static_cast<uint8_t>(Kind)) {
+        return Status::Error(StatusCode::kMetadataMismatch, "table_kind mismatch");
     }
-    const HashId file_hash_id = static_cast<HashId>(hdr.hash_id);
-    if (!hash_id_supported_on_platform(file_hash_id)) {
-        return Status::Error(StatusCode::kMetadataMismatch, "unsupported or disabled hash_id");
+    const HashFunc file_hash_func = static_cast<HashFunc>(hdr.hash_func);
+    if (!is_supported(file_hash_func)) {
+        return Status::Error(StatusCode::kMetadataMismatch, "unsupported or disabled hash_func");
     }
     if (hdr.key_size != sizeof(SlotKey)) {
         return Status::Error(StatusCode::kMetadataMismatch, "key_size mismatch");
     }
-    constexpr uint16_t kExpectedValSize = slot_val_size<SlotVal>();
+    constexpr uint16_t kExpectedValSize = slot_value_size<Value>();
     if (hdr.val_size != kExpectedValSize) {
         return Status::Error(StatusCode::kMetadataMismatch, "val_size mismatch");
     }
@@ -373,21 +373,21 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
         return Status::Error(StatusCode::kCorruptLayout, "num_buckets must be >= 2");
     }
 
-    if constexpr (Engine == EngineType::kPtrFph) {
+    if constexpr (Kind == TableKind::kPtrFph) {
         if (hdr.num_buckets_p1 == 0 || hdr.num_buckets_p1 >= hdr.num_buckets) {
             return Status::Error(StatusCode::kCorruptLayout, "invalid PtrFph num_buckets_p1 split");
         }
     } else {
         if (hdr.num_buckets_p1 != 0) {
-            return Status::Error(StatusCode::kCorruptLayout, "CuckooTag8 num_buckets_p1 must be 0");
+            return Status::Error(StatusCode::kCorruptLayout, "Cuckoo num_buckets_p1 must be 0");
         }
         uint64_t expected_slots = 0;
         if (!checked_mul_u64(hdr.num_buckets, 8ull, expected_slots) || hdr.num_slots != expected_slots) {
-            return Status::Error(StatusCode::kCorruptLayout, "CuckooTag8 num_slots != num_buckets * 8");
+            return Status::Error(StatusCode::kCorruptLayout, "Cuckoo num_slots != num_buckets * 8");
         }
     }
 
-    auto layout_res = compute_layout<SlotKey, SlotVal, Engine, UseSoA>(hdr.num_slots, hdr.num_buckets);
+    auto layout_res = compute_layout<SlotKey, Value, Kind, UseSoA>(hdr.num_slots, hdr.num_buckets);
     if (!layout_res) {
         return layout_res.status();
     }
@@ -395,20 +395,8 @@ template <SlotInt SlotKey, ValidSlotVal SlotVal, EngineType Engine, bool UseSoA>
     if (off.total_bytes != hdr.total_bytes) {
         return Status::Error(StatusCode::kCorruptLayout, "header total_bytes disagrees with layout");
     }
-    return ValidatedBlob{hdr, off};
+    return ValidatedTable{hdr, off};
 }
 
-/// Writes a serialized table blob to disk for direct mmap() loading.
-inline Status write_blob_to_file(const char* path, std::string_view blob) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        return Status::Error(StatusCode::kInvalidArgument, "failed to open output file");
-    }
-    out.write(blob.data(), static_cast<std::streamsize>(blob.size()));
-    if (!out.good()) {
-        return Status::Error(StatusCode::kBuildFailed, "failed while writing blob to file");
-    }
-    return Status::Ok();
-}
-
+}  // namespace detail
 }  // namespace immht

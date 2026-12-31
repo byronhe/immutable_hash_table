@@ -32,51 +32,51 @@ void build_test_dataset(std::string& arena,
     }
     const char* base = arena.data();
     items = spans;
-    for (const auto& [handle, val] : items) {
-        keys.emplace_back(base + immht::PackedStringRef::offset(handle),
-                          immht::PackedStringRef::length(handle));
+    for (const auto& [slot_key, val] : items) {
+        keys.emplace_back(base + immht::PackedStringRef::offset(slot_key),
+                          immht::PackedStringRef::length(slot_key));
     }
 }
 
-template <immht::EngineType Engine>
-immht::StatusOr<std::string> build_for_engine(immht::BuildOptions opts) {
+template <immht::TableKind Kind>
+immht::StatusOr<std::string> build_for_kind(immht::BuildOptions opts) {
     std::string arena;
     std::vector<std::pair<uint64_t, uint64_t>> items;
     std::vector<std::string_view> keys;
     build_test_dataset(arena, items, keys);
     const char* base = arena.data();
-    auto proj = [base](uint64_t h) noexcept -> std::string_view {
-        return {base + immht::PackedStringRef::offset(h), immht::PackedStringRef::length(h)};
+    auto key_of = [base](uint64_t k) noexcept -> std::string_view {
+        return {base + immht::PackedStringRef::offset(k), immht::PackedStringRef::length(k)};
     };
-    return immht::ImmutableMapBuilder<uint64_t, uint64_t, Engine>::Build(items, proj, opts);
+    return immht::ImmutableMapBuilder<uint64_t, uint64_t, Kind>::Build(items, key_of, opts);
 }
 
-template <immht::EngineType Engine>
+template <immht::TableKind Kind>
 immht::StatusCode lookup_live_view_impl(
-    const immht::ImmutableMapView<uint64_t, uint64_t, Engine>& view) {
+    const immht::ImmutableMapView<uint64_t, uint64_t, Kind>& view) {
     std::string arena;
     std::vector<std::pair<uint64_t, uint64_t>> items;
     std::vector<std::string_view> keys;
     build_test_dataset(arena, items, keys);
     const char* base = arena.data();
-    auto proj = [base](uint64_t h) noexcept -> std::string_view {
-        return {base + immht::PackedStringRef::offset(h), immht::PackedStringRef::length(h)};
+    auto key_of = [base](uint64_t k) noexcept -> std::string_view {
+        return {base + immht::PackedStringRef::offset(k), immht::PackedStringRef::length(k)};
     };
     for (size_t i = 0; i < keys.size(); ++i) {
-        const uint64_t* v = view.find(keys[i], proj);
+        const uint64_t* v = view.find(keys[i], key_of);
         if (!v || *v != static_cast<uint64_t>(i * 17 + 3)) {
             return immht::StatusCode::kBuildFailed;
         }
     }
-    if (view.find(std::string_view("mixed_march_missing_key"), proj) != nullptr) {
+    if (view.find(std::string_view("mixed_march_missing_key"), key_of) != nullptr) {
         return immht::StatusCode::kBuildFailed;
     }
     return immht::StatusCode::kOk;
 }
 
-template <immht::EngineType Engine>
-immht::StatusCode attach_and_verify_for_engine(std::string_view blob) {
-    auto view_res = immht::ImmutableMapView<uint64_t, uint64_t, Engine>::Attach(blob);
+template <immht::TableKind Kind>
+immht::StatusCode attach_and_verify_for_kind(std::string_view table) {
+    auto view_res = immht::ImmutableMapView<uint64_t, uint64_t, Kind>::Attach(table);
     if (!view_res) {
         return view_res.status().code;
     }
@@ -85,32 +85,30 @@ immht::StatusCode attach_and_verify_for_engine(std::string_view blob) {
 
 }  // namespace
 
-immht::HashId noaes_default_hash_id() noexcept {
-    return immht::default_string_hash_id();
+immht::HashFunc noaes_default_hash_func() noexcept {
+    return immht::default_string_hash_func();
 }
 
-immht::StatusOr<std::string> noaes_build_strings(immht::EngineType engine,
-                                                 immht::BuildOptions opts) {
-    if (engine == immht::EngineType::kPtrFph) {
-        return build_for_engine<immht::EngineType::kPtrFph>(opts);
+immht::StatusOr<std::string> noaes_build_strings(immht::TableKind kind, immht::BuildOptions opts) {
+    if (kind == immht::TableKind::kPtrFph) {
+        return build_for_kind<immht::TableKind::kPtrFph>(opts);
     }
-    return build_for_engine<immht::EngineType::kCuckooTag8>(opts);
+    return build_for_kind<immht::TableKind::kCuckoo>(opts);
 }
 
-immht::StatusCode noaes_attach_and_verify(immht::EngineType engine,
-                                          std::string_view blob) noexcept {
-    if (engine == immht::EngineType::kPtrFph) {
-        return attach_and_verify_for_engine<immht::EngineType::kPtrFph>(blob);
+immht::StatusCode noaes_attach_and_verify(immht::TableKind kind, std::string_view table) noexcept {
+    if (kind == immht::TableKind::kPtrFph) {
+        return attach_and_verify_for_kind<immht::TableKind::kPtrFph>(table);
     }
-    return attach_and_verify_for_engine<immht::EngineType::kCuckooTag8>(blob);
+    return attach_and_verify_for_kind<immht::TableKind::kCuckoo>(table);
 }
 
 immht::StatusCode noaes_lookup_in_ptr_view(
-    const immht::ImmutableMapView<uint64_t, uint64_t, immht::EngineType::kPtrFph>& view) {
+    const immht::ImmutableMapView<uint64_t, uint64_t, immht::TableKind::kPtrFph>& view) {
     return lookup_live_view_impl(view);
 }
 
 immht::StatusCode noaes_lookup_in_cuckoo_view(
-    const immht::ImmutableMapView<uint64_t, uint64_t, immht::EngineType::kCuckooTag8>& view) {
+    const immht::ImmutableMapView<uint64_t, uint64_t, immht::TableKind::kCuckoo>& view) {
     return lookup_live_view_impl(view);
 }

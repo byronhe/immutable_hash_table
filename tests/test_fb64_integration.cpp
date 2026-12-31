@@ -104,24 +104,24 @@ int main() {
         return {sbase + immht::PackedStringRef::offset(h), immht::PackedStringRef::length(h)};
     };
     immht::BuildOptions idf_opts;
-    idf_opts.hash_id = immht::HashId::kRapidHash64;
+    idf_opts.hash_func = immht::HashFunc::kRapidHash64;
     auto idf_blob =
-        immht::ImmutableMapBuilder<uint64_t, double, immht::EngineType::kPtrFph>::Build(
+        immht::ImmutableMapBuilder<uint64_t, double, immht::TableKind::kPtrFph>::Build(
             idf_items, idf_proj, idf_opts);
     REQUIRE(idf_blob.ok());
 
 #if IMMHT_HAS_GXHASH
     if (immht::cpu_supports_aes()) {
         immht::BuildOptions idf_gx_opts;
-        idf_gx_opts.hash_id = immht::HashId::kGxHash64;
+        idf_gx_opts.hash_func = immht::HashFunc::kGxHash64;
         auto idf_gx_blob =
-            immht::ImmutableMapBuilder<uint64_t, double, immht::EngineType::kPtrFph>::Build(
+            immht::ImmutableMapBuilder<uint64_t, double, immht::TableKind::kPtrFph>::Build(
                 idf_items, idf_proj, idf_gx_opts);
         REQUIRE(idf_gx_blob.ok());
         auto idf_gx_view =
-            immht::ImmutableMapView<uint64_t, double, immht::EngineType::kPtrFph>::Attach(
+            immht::ImmutableMapView<uint64_t, double, immht::TableKind::kPtrFph>::Attach(
                 idf_gx_blob.value());
-        REQUIRE(idf_gx_view.ok() && idf_gx_view.value().hash_id() == immht::HashId::kGxHash64);
+        REQUIRE(idf_gx_view.ok() && idf_gx_view.value().hash_func() == immht::HashFunc::kGxHash64);
     }
 #endif
 
@@ -131,7 +131,7 @@ int main() {
         hmm_items.push_back({r, Emit4{{-1.0f, -2.0f, -1e30f, -0.25f * (r & 7)}}});
     }
     auto hmm_blob =
-        immht::ImmutableMapBuilder<uint32_t, Emit4, immht::EngineType::kPtrFph>::Build(hmm_items);
+        immht::ImmutableMapBuilder<uint32_t, Emit4, immht::TableKind::kPtrFph>::Build(hmm_items);
     REQUIRE(hmm_blob.ok());
 
     // 3. Build variable-length FlatBuffers mini-tables packed inside 64-bit obj_arena + CuckooTag8 index
@@ -153,7 +153,7 @@ int main() {
         obj_items.push_back({id, off});
     }
     auto obj_blob =
-        immht::ImmutableMapBuilder<uint32_t, uint64_t, immht::EngineType::kCuckooTag8>::Build(obj_items);
+        immht::ImmutableMapBuilder<uint32_t, uint64_t, immht::TableKind::kCuckoo>::Build(obj_items);
     REQUIRE(obj_blob.ok());
 
     // 4. Assemble FlatBufferBuilder64 (all Offset64 vectors before any 32-bit String/Offset)
@@ -211,22 +211,22 @@ int main() {
     REQUIRE((reinterpret_cast<uintptr_t>(obj_view_buf.data()) % 64) == 0);
 
     auto idf_view =
-        immht::ImmutableMapView<uint64_t, double, immht::EngineType::kPtrFph>::Attach(idf_view_buf);
+        immht::ImmutableMapView<uint64_t, double, immht::TableKind::kPtrFph>::Attach(idf_view_buf);
     auto hmm_view =
-        immht::ImmutableMapView<uint32_t, Emit4, immht::EngineType::kPtrFph>::Attach(hmm_view_buf);
+        immht::ImmutableMapView<uint32_t, Emit4, immht::TableKind::kPtrFph>::Attach(hmm_view_buf);
     auto obj_view =
-        immht::ImmutableMapView<uint32_t, uint64_t, immht::EngineType::kCuckooTag8>::Attach(obj_view_buf);
+        immht::ImmutableMapView<uint32_t, uint64_t, immht::TableKind::kCuckoo>::Attach(obj_view_buf);
     REQUIRE(idf_view.ok() && hmm_view.ok() && obj_view.ok());
     REQUIRE(idf_view.value().checksum() != 0);
     REQUIRE(hmm_view.value().checksum() != 0);
     REQUIRE(obj_view.value().checksum() != 0);
 
     const char* mmap_str = reinterpret_cast<const char*>(archive->string_arena()->data());
-    auto mmap_str_proj = [mmap_str](uint64_t h) noexcept -> std::string_view {
+    auto mmap_str_key_of = [mmap_str](uint64_t h) noexcept -> std::string_view {
         return {mmap_str + immht::PackedStringRef::offset(h), immht::PackedStringRef::length(h)};
     };
     for (size_t i = 0; i < idf_words.size(); ++i) {
-        const double* v = idf_view.value().find(std::string_view(idf_words[i]), mmap_str_proj);
+        const double* v = idf_view.value().find(std::string_view(idf_words[i]), mmap_str_key_of);
         REQUIRE(v != nullptr && *v == idf_items[i].second);
     }
 
@@ -236,16 +236,14 @@ int main() {
     }
 
     const uint8_t* mmap_obj = archive->obj_arena()->data();
-    auto obj_val_proj = [mmap_obj](const uint64_t& off) noexcept -> const MiniEntry* {
-        return flatbuffers::GetRoot<MiniEntry>(mmap_obj + off);
-    };
     for (uint32_t id = 100; id < 300; ++id) {
-        auto entry = obj_view.value().find(id, std::identity{}, obj_val_proj);
-        REQUIRE(entry.has_value());
-        REQUIRE((*entry)->weight() == static_cast<int32_t>(id * 17));
-        REQUIRE(std::string_view((*entry)->label()->c_str()) == ("entry_" + std::to_string(id)));
+        const uint64_t* off = obj_view.value().find(id);
+        REQUIRE(off != nullptr);
+        const MiniEntry* entry = flatbuffers::GetRoot<MiniEntry>(mmap_obj + *off);
+        REQUIRE(entry->weight() == static_cast<int32_t>(id * 17));
+        REQUIRE(std::string_view(entry->label()->c_str()) == ("entry_" + std::to_string(id)));
     }
-    REQUIRE(!obj_view.value().find(9999u, std::identity{}, obj_val_proj).has_value());
+    REQUIRE(obj_view.value().find(9999u) == nullptr);
 
     ::munmap(mapped, static_cast<size_t>(st.st_size));
     ::close(rfd);
